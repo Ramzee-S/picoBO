@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use picoBO in your research, please cite it as below."
+title: picoBO
+abstract: >-
+  A small, fast C/LAPACK Gaussian Process engine for Bayesian optimization,
+  with Python bindings.
+type: software
+authors:
+  - family-names: Sala
+    given-names: R.
+    affiliation: Libre-Labs.org
+version: 0.4.0
+license: MIT
+repository-code: "https://github.com/Ramzee-S/picoBO"
+url: "https://github.com/Ramzee-S/picoBO"
+keywords:
+  - bayesian-optimization
+  - gaussian-process
+  - surrogate-model
+  - black-box-optimization
+preferred-citation:
+  type: article
+  title: "picoBO: A Small, Fast Gaussian Process Engine for Bayesian Optimization"
+  authors:
+    - family-names: Sala
+      given-names: R.
+      affiliation: Libre-Labs.org
+  year: 2026

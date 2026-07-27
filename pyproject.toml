@@ -1,0 +1,68 @@
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "picobo"
+version = "0.4.0"
+description = "picoBO — a small, fast C/LAPACK engine for Bayesian optimization"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.8"
+authors = [{name = "R. Sala"}]
+keywords = [
+    "bayesian-optimization", "gaussian-process", "surrogate-model",
+    "black-box-optimization", "machine-learning",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["numpy>=1.20"]
+
+[project.urls]
+Homepage = "https://github.com/Ramzee-S/picoBO"
+Repository = "https://github.com/Ramzee-S/picoBO"
+Issues = "https://github.com/Ramzee-S/picoBO/issues"
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "scipy>=1.7", "scikit-learn>=1.0"]
+
+# ── Build: scikit-build-core drives CMake, so `pip install .` compiles the
+#    C library and packages the shared object into the wheel automatically. ──
+[tool.scikit-build]
+minimum-version = "0.10"
+wheel.packages = ["python/picobo"]
+cmake.version = ">=3.16"
+build-dir = "build/{wheel_tag}"          # out-of-source; keeps the tree clean
+sdist.exclude = ["build", "_skbuild", "wheelhouse", ".pytest_cache", "bench"]
+
+[tool.scikit-build.cmake.define]
+# Portable ISA for redistributable wheels (native tuning is non-portable).
+NATIVE_ARCH = "OFF"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --tb=short"
+
+# ── Wheels: cibuildwheel builds redistributable wheels in CI. The build
+#    container installs a system OpenBLAS (standard BLAS/LAPACK symbols) and
+#    gfortran; CMake links them and auditwheel vendors OpenBLAS + libgfortran
+#    into the wheel, making it self-contained. The numerics self-check runs as
+#    the wheel test, so any bad-BLAS build fails instead of shipping. ──
+[tool.cibuildwheel]
+build = "cp38-* cp39-* cp310-* cp311-* cp312-* cp313-*"
+skip = "*-musllinux_* *_i686"
+build-frontend = "build"
+test-requires = ["pytest", "scipy", "scikit-learn"]
+test-command = "python -c \"import picobo; picobo.verify_numerics()\" && pytest {project}/tests -q"
+
+[tool.cibuildwheel.linux]
+# AlmaLinux 8 image: has openblas-devel + gcc-gfortran in its default repos.
+manylinux-x86_64-image = "manylinux_2_28"
+before-all = "dnf install -y openblas-devel gcc-gfortran"

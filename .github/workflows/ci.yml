@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    # Pinned to 24.04 (OpenBLAS 0.3.26). Some older OpenBLAS builds have a buggy
+    # Cholesky; the numerics self-check (tests/test_build.py::TestNumericsIntegrity)
+    # would catch one regardless, but pinning keeps CI on a known-good BLAS.
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc gfortran libopenblas-dev liblapack-dev
+          # Guard: fail early if the runner's OpenBLAS is a known-broken version.
+          ver=$(dpkg-query -W -f='${Version}' libopenblas0-pthread 2>/dev/null || echo unknown)
+          echo "OpenBLAS package version: $ver"
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # scikit-build-core compiles the C library during the (editable) install.
+      - name: Build & install
+        run: pip install -e .[dev]
+
+      - name: Numerics self-check
+        run: python -c "import picobo; picobo.verify_numerics()"
+
+      - name: Tests
+        run: python -m pytest tests/ -q

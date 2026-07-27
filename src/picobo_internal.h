@@ -1,0 +1,207 @@
+/* picobo_internal.h — Internal structures and constants */
+#ifndef PICOBO_INTERNAL_H
+#define PICOBO_INTERNAL_H
+
+#include "picobo.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <float.h>
+
+/* ── Constants ─────────────────────────────────────────────────── */
+#define PICOBO_MAX_DIM     128
+#define PICOBO_MAX_GROUPS   64
+#define PICOBO_VERSION     "0.1.0"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* ── BLAS/LAPACK prototypes ────────────────────────────────────── */
+/* We call Fortran BLAS/LAPACK directly via their C ABI names */
+
+/* BLAS */
+extern double ddot_(const int* n, const double* x, const int* incx,
+                    const double* y, const int* incy);
+extern void   dcopy_(const int* n, const double* x, const int* incx,
+                     double* y, const int* incy);
+extern void   dscal_(const int* n, const double* alpha,
+                     double* x, const int* incx);
+extern void   daxpy_(const int* n, const double* alpha,
+                     const double* x, const int* incx,
+                     double* y, const int* incy);
+extern void   dgemv_(const char* trans, const int* m, const int* n,
+                     const double* alpha, const double* A, const int* lda,
+                     const double* x, const int* incx,
+                     const double* beta, double* y, const int* incy);
+extern void   dgemm_(const char* transa, const char* transb,
+                     const int* m, const int* n, const int* k,
+                     const double* alpha, const double* A, const int* lda,
+                     const double* B, const int* ldb,
+                     const double* beta, double* C, const int* ldc);
+extern void   dsyrk_(const char* uplo, const char* trans,
+                     const int* n, const int* k,
+                     const double* alpha, const double* A, const int* lda,
+                     const double* beta, double* C, const int* ldc);
+extern void   dtrsv_(const char* uplo, const char* trans, const char* diag,
+                     const int* n, const double* A, const int* lda,
+                     double* x, const int* incx);
+extern void   dtrsm_(const char* side, const char* uplo,
+                     const char* transa, const char* diag,
+                     const int* m, const int* n,
+                     const double* alpha, const double* A, const int* lda,
+                     double* B, const int* ldb);
+extern double dnrm2_(const int* n, const double* x, const int* incx);
+
+/* LAPACK */
+extern void dpotrf_(const char* uplo, const int* n, double* A,
+                    const int* lda, int* info);
+extern void dpotrs_(const char* uplo, const int* n, const int* nrhs,
+                    const double* A, const int* lda,
+                    double* B, const int* ldb, int* info);
+extern void dpotri_(const char* uplo, const int* n, double* A,
+                    const int* lda, int* info);
+
+/* ── L-BFGS-B Fortran interface ────────────────────────────────── */
+extern void setulb_(const int* n, const int* m,
+                    double* x, const double* l, const double* u,
+                    const int* nbd, double* f, double* g,
+                    const double* factr, const double* pgtol,
+                    double* wa, int* iwa,
+                    char* task, const int* iprint,
+                    char* csave, int* lsave, int* isave, double* dsave,
+                    int task_len, int csave_len);
+
+/* ── Internal model structure ──────────────────────────────────── */
+struct gp_model {
+    /* Configuration */
+    int D;
+    gp_kernel_t kernel;
+    double noise_var;
+    int learn_noise;            /* 1 = include log(σn) in theta for joint L-BFGS */
+
+    /* ARD mode */
+    gp_ard_mode_t ard_mode;
+    int n_theta;
+    int n_groups;
+    int* dim_to_group;          /* length D, NULL if not grouped */
+
+    /* Hyperparameters: length n_theta */
+    double* theta;
+    double* theta_lower;
+    double* theta_upper;
+
+    /* Prior */
+    int has_prior;
+    double* prior_mean;         /* length n_theta, NULL if no prior */
+    double* prior_var;          /* length n_theta */
+
+    /* Precomputed: inv_ls2[d] = 1/ls_d^2 — always length D */
+    double* inv_ls2;
+    double  signal_var;         /* exp(theta[n_theta-1]) */
+
+    /* Training data (owned, column-major) */
+    int N;
+    int N_alloc;
+    double* X;                  /* N_alloc x D */
+    double* y;                  /* N_alloc, centered */
+    double  y_mean;
+
+    /* Cached decomposition */
+    double* L;                  /* N_alloc x N_alloc lower Cholesky */
+    double* alpha;              /* K^{-1} y, length N_alloc */
+    double  lml;
+    int     fitted;             /* 1 if model has been fit */
+
+    /* Optional K_inv cache */
+    double* K_inv;              /* N x N */
+    int     K_inv_valid;
+
+    /* Workspace */
+    double* work_N;
+    double* work_N2;
+    double* work_NN;
+
+    /* Refit strategy */
+    gp_refit_strategy_t refit_strategy;
+    int refit_interval;
+    int updates_since_refit;
+    int incremental_updates;
+    int max_incremental;
+
+    /* X normalization */
+    int normalize_X;          /* 0 = off, 1 = on */
+    double* X_min;            /* length D, min per dimension */
+    double* X_range;          /* length D, range per dimension (max-min) */
+
+    /* Condition number estimate */
+    double cond_est;          /* Estimated condition number from Cholesky diagonal */
+
+    /* Solver mode: 0 = Cholesky (default), 1 = hybrid CG for large N */
+    int use_cg;
+};
+
+/* ── Signal variance index helper ─────────────────────────────── */
+/* When learn_noise=1, theta layout is [ls..., log_sv, log_noise],
+ * so signal_var moves from n_theta-1 to n_theta-2. */
+static inline int gp_sv_index(const gp_model_t* m) {
+    return m->n_theta - 1 - m->learn_noise;
+}
+
+/* ── Internal function declarations ────────────────────────────── */
+
+/* utils.c */
+void   picobo_precompute_inv_ls2(gp_model_t* model);
+void   picobo_ensure_capacity(gp_model_t* model, int N_needed);
+double picobo_rand_uniform(double lo, double hi);
+void   picobo_seed_rng(unsigned int seed);
+
+/* kernels.c */
+void kernel_matrix(const gp_model_t* model,
+                   const double* X1, int N1, int lda1,
+                   const double* X2, int N2, int lda2,
+                   int symmetric, double* K_out, int ldk);
+void kernel_cross(const gp_model_t* model,
+                  const double* X_train, int N_train, int lda_train,
+                  const double* X_test, int N_test, int lda_test,
+                  double* K_out, int ldk);
+double kernel_self(const gp_model_t* model);
+
+/* kernels_grad.c */
+void kernel_grad(const gp_model_t* model,
+                 const double* X, int N, int lda_X,
+                 const double* K, int ldk,
+                 const double* Q, int ldq,
+                 double* grad_out);     /* length n_theta */
+
+/* cholesky.c */
+int  cholesky_factorize(double* A, int N, double jitter);
+int  cholesky_factorize_lda(double* A, int N, int lda, double jitter);
+void cholesky_solve(const double* L, int N, double* b, int nrhs);
+int  cholesky_inverse(double* L, int N);
+int  cholesky_rank1_update(double* L, int N_old, int lda,
+                           const double* k_cross, double k_self);
+
+/* likelihood.c */
+double compute_lml(gp_model_t* model, const double* theta);
+double compute_lml_and_grad(gp_model_t* model,
+                            const double* theta, double* grad_out);
+double compute_lml_and_grad_cg(gp_model_t* model,
+                                const double* theta, double* grad_out);
+
+/* hyperopt.c */
+double hyperopt_lbfgsb(gp_model_t* model, double* theta,
+                       int max_iter, double factr, double pgtol);
+double hyperopt_multi_restart(gp_model_t* model, int n_restarts,
+                              int max_iter);
+
+/* predict.c — uses public API */
+
+/* acquisition.c */
+double normal_cdf(double x);
+double normal_pdf(double x);
+
+/* loo.c */
+void compute_K_inv(gp_model_t* model);
+
+#endif /* PICOBO_INTERNAL_H */
