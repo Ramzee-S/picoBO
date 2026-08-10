@@ -20,16 +20,25 @@ def _load_lib():
     }.get(platform.system(), ".so")
 
     pkg_dir = Path(__file__).parent
+    lib_name = f"libpicobo{suffix}"
     candidates = [
-        pkg_dir / f"libpicobo{suffix}",
-        pkg_dir / "lib" / f"libpicobo{suffix}",
-        pkg_dir.parent.parent / "build" / f"libpicobo{suffix}",
+        pkg_dir / lib_name,                       # installed wheel / install.sh
+        pkg_dir / "lib" / lib_name,
+        pkg_dir.parent.parent / "build" / lib_name,
     ]
     for path in candidates:
         if path.exists():
             return ctypes.CDLL(str(path))
+    # Editable installs (pip install -e .): scikit-build-core leaves the shared
+    # library under build/{wheel_tag}/ rather than beside these bindings. Search
+    # the build tree as a last resort before the system loader.
+    build_dir = pkg_dir.parent.parent / "build"
+    if build_dir.is_dir():
+        found = next(build_dir.rglob(lib_name), None)
+        if found is not None:
+            return ctypes.CDLL(str(found))
     # Fallback: system library path
-    return ctypes.CDLL(f"libpicobo{suffix}")
+    return ctypes.CDLL(lib_name)
 
 
 _lib = _load_lib()

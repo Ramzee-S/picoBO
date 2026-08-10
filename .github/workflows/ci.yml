@@ -29,9 +29,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # scikit-build-core compiles the C library during the (editable) install.
+      # scikit-build-core compiles the C library during the install and bundles
+      # libpicobo.so inside the package (picobo/libpicobo.so). A non-editable
+      # install is used so the shared library sits next to the bindings, exactly
+      # as it does in a released wheel — an editable install leaves the .so in
+      # the build tree, where the loader would not find it.
       - name: Build & install
-        run: pip install -e .[dev]
+        run: pip install .[dev]
 
       - name: Numerics self-check
         run: python -c "import picobo; picobo.verify_numerics()"
