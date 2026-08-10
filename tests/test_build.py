@@ -37,7 +37,7 @@ class TestLibraryLoad:
     def test_import_picobo(self):
         from picobo import (GP, Optimizer, OptimizerV2, minimize,
                             PicoBOSurrogate, __version__)
-        assert __version__ == "0.4.0.1"
+        assert __version__ == "0.4.0.2"
 
     def test_create_destroy(self):
         from picobo import GP

@@ -123,6 +123,12 @@ _lib.gp_update_batch.argtypes = [c_void_p, c_double_p, c_double_p, c_int]
 _lib.gp_recompute.restype = None
 _lib.gp_recompute.argtypes = [c_void_p]
 
+_lib.gp_truncate.restype = c_int
+_lib.gp_truncate.argtypes = [c_void_p, c_int]
+
+_lib.gp_ei_value_grad.restype = c_double
+_lib.gp_ei_value_grad.argtypes = [c_void_p, c_double_p, c_double, c_double_p]
+
 _lib.gp_set_refit_strategy.restype = None
 _lib.gp_set_refit_strategy.argtypes = [c_void_p, c_int, c_int]
 

@@ -107,6 +107,19 @@ double gp_update_batch(gp_model_t* model,
 
 void gp_recompute(gp_model_t* model);
 
+/* Roll back the active training set to its first `n` points and rebuild the
+ * decomposition (used to undo fantasy rank-1 updates in batch acquisition).
+ * Cheaper and drift-free vs a full re-fit: keeps the current hyperparameters
+ * and y_mean, and the original rows are untouched by gp_update. No-op if
+ * n >= current N; clamps at 0. Returns the new training count. */
+int gp_truncate(gp_model_t* model, int n);
+
+/* Expected Improvement value and its analytical gradient d(EI)/dx at a single
+ * point x (original input space, length D). Returns EI; fills grad_out (length
+ * D) when non-NULL. */
+double gp_ei_value_grad(gp_model_t* model, const double* x,
+                        double f_best, double* grad_out);
+
 void gp_set_refit_strategy(gp_model_t* model,
                            gp_refit_strategy_t strategy, int interval);
 

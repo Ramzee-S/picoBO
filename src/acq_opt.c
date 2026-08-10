@@ -89,6 +89,151 @@ static double neg_ei_and_grad(
     return f0;
 }
 
+/* ── Analytical EI value + gradient ──────────────────────────────
+ *
+ * EI(x) = (f_best - mu)·Phi(z) + sigma·phi(z),  z = (f_best - mu)/sigma
+ * with the standard envelope identity dEI = -Phi(z)·dmu + phi(z)·dsigma
+ * (the terms through z cancel). We need dmu/dx and dsigma/dx:
+ *   dmu/dx_j   = sum_i alpha_i · dk_i/dx_j
+ *   dvar/dx_j  = -2 · sum_i beta_i · dk_i/dx_j,  beta = K^{-1} k_s
+ *   dsigma/dx_j = dvar/dx_j / (2·sigma)
+ * For picoBO's kernels (r2 = sum_d inv_ls2[d]·Δ_d², Δ_d = xn_d - Xn_id):
+ *   dk_i/dxn_j = C_i · inv_ls2[j] · Δ_ij, with
+ *     RBF : C_i = -k_i
+ *     M52 : C_i = -sv·(5/3)·(1 + sqrt5·r)·e^{-sqrt5·r}
+ *     M32 : C_i = -3·sv·e^{-sqrt3·r}
+ * A trailing chain-rule factor 1/X_range[j] maps the gradient back to the
+ * original (un-normalized) input space. Matches gp_predict's mean/var exactly.
+ */
+static double neg_ei_and_grad_analytic(
+    gp_model_t *model, const double *x, double f_best,
+    double *grad, int D, const double *lb, const double *ub
+) {
+    (void)lb; (void)ub;
+    const int N = model->N;
+    const int N_alloc = model->N_alloc;
+    const double sv = model->signal_var;
+
+    double xn[PICOBO_MAX_DIM];
+    for (int j = 0; j < D; j++)
+        xn[j] = model->normalize_X
+              ? (x[j] - model->X_min[j]) / model->X_range[j] : x[j];
+
+    double *k_s  = (double *)malloc((size_t)N * sizeof(double));
+    double *Cvec = (double *)malloc((size_t)N * sizeof(double));
+    double *v    = (double *)malloc((size_t)N * sizeof(double));
+    double *beta = (double *)malloc((size_t)N * sizeof(double));
+    if (!k_s || !Cvec || !v || !beta) {
+        free(k_s); free(Cvec); free(v); free(beta);
+        return neg_ei_at(model, x, f_best);   /* fall back to value-only */
+    }
+
+    for (int i = 0; i < N; i++) {
+        double r2 = 0.0;
+        for (int j = 0; j < D; j++) {
+            double dlt = xn[j] - model->X[i + (size_t)j * N_alloc];
+            r2 += dlt * dlt * model->inv_ls2[j];
+        }
+        double k, C;
+        switch (model->kernel) {
+        case GP_KERNEL_MATERN_52: {
+            double r = sqrt(r2), s5r = 2.2360679774997898 * r, e = exp(-s5r);
+            k = sv * (1.0 + s5r + (5.0/3.0) * r2) * e;
+            C = -sv * (5.0/3.0) * (1.0 + s5r) * e;
+            break;
+        }
+        case GP_KERNEL_MATERN_32: {
+            double r = sqrt(r2), s3r = 1.7320508075688772 * r, e = exp(-s3r);
+            k = sv * (1.0 + s3r) * e;
+            C = -3.0 * sv * e;
+            break;
+        }
+        default: {  /* RBF */
+            k = sv * exp(-0.5 * r2);
+            C = -k;
+            break;
+        }
+        }
+        k_s[i] = k;
+        Cvec[i] = C;
+        v[i] = k;      /* v will be overwritten with L^{-1} k_s */
+    }
+
+    /* mu = k_s' alpha + y_mean */
+    double mu = model->y_mean;
+    for (int i = 0; i < N; i++) mu += k_s[i] * model->alpha[i];
+
+    /* v = L^{-1} k_s ; beta = L^{-T} v = K^{-1} k_s */
+    {
+        const int inc = 1;
+        dtrsv_("L", "N", "N", &N, model->L, &N_alloc, v, &inc);
+        for (int i = 0; i < N; i++) beta[i] = v[i];
+        dtrsv_("L", "T", "N", &N, model->L, &N_alloc, beta, &inc);
+    }
+    double vv = 0.0;
+    for (int i = 0; i < N; i++) vv += v[i] * v[i];
+    double var = kernel_self(model) - vv;
+    double sigma = (var > 1e-24) ? sqrt(var) : 0.0;
+
+    double imp = f_best - mu;
+
+    if (sigma < 1e-12) {
+        /* Degenerate: EI ~ max(imp,0); grad ~ -dmu (through the imp term). */
+        double neg = (imp > 0.0) ? -imp : 0.0;
+        if (grad) {
+            for (int j = 0; j < D; j++) {
+                double s = 0.0;
+                for (int i = 0; i < N; i++)
+                    s += model->alpha[i] * Cvec[i]
+                       * (xn[j] - model->X[i + (size_t)j * N_alloc]);
+                double dmu = model->inv_ls2[j] * s;
+                double scale = model->normalize_X ? 1.0 / model->X_range[j] : 1.0;
+                grad[j] = (imp > 0.0) ? (dmu * scale) : 0.0;  /* d(neg)/dx = dmu */
+            }
+        }
+        free(k_s); free(Cvec); free(v); free(beta);
+        return neg;
+    }
+
+    double z = imp / sigma;
+    double Phi = normal_cdf(z), phi = normal_pdf(z);
+    double neg = -(imp * Phi + sigma * phi);
+
+    if (grad) {
+        for (int j = 0; j < D; j++) {
+            double sa = 0.0, sb = 0.0;
+            for (int i = 0; i < N; i++) {
+                double dlt = xn[j] - model->X[i + (size_t)j * N_alloc];
+                double wc = Cvec[i] * dlt;
+                sa += model->alpha[i] * wc;
+                sb += beta[i] * wc;
+            }
+            double dmu  = model->inv_ls2[j] * sa;
+            double dvar = -2.0 * model->inv_ls2[j] * sb;
+            double dsig = dvar / (2.0 * sigma);
+            double dEI  = -Phi * dmu + phi * dsig;          /* d(EI)/dxn_j */
+            double scale = model->normalize_X ? 1.0 / model->X_range[j] : 1.0;
+            grad[j] = -dEI * scale;                          /* d(neg_EI)/dx_j */
+        }
+    }
+
+    free(k_s); free(Cvec); free(v); free(beta);
+    return neg;
+}
+
+/* Public wrapper: EI value and its analytical gradient d(EI)/dx at a single
+ * point x (original input space). Returns EI; fills grad_out (length D) if
+ * non-NULL. Useful for gradient-based acquisition and for testing. */
+double gp_ei_value_grad(gp_model_t *model, const double *x,
+                        double f_best, double *grad_out)
+{
+    double neg = neg_ei_and_grad_analytic(model, x, f_best, grad_out,
+                                          model->D, NULL, NULL);
+    if (grad_out)
+        for (int j = 0; j < model->D; j++) grad_out[j] = -grad_out[j];
+    return -neg;
+}
+
 /* ── L-BFGS-B single start ───────────────────────────────────── */
 
 static void fill_task_acq(char *task, const char *str, int len) {
@@ -128,7 +273,7 @@ static double acqopt_lbfgsb_single(
                 &factr, &pgtol, wa, iwa, task, &iprint,
                 csave, lsave, isave, dsave, 60, 60);
         if (strncmp(task, "FG", 2) == 0) {
-            f = neg_ei_and_grad(model, x, f_best, g, D, lb, ub);
+            f = neg_ei_and_grad_analytic(model, x, f_best, g, D, lb, ub);
         } else if (strncmp(task, "NEW_X", 5) == 0) {
             if (++iter >= max_iter) fill_task_acq(task, "STOP", 60);
         } else {

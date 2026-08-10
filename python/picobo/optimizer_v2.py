@@ -60,6 +60,15 @@ class OptimizerV2:
         wall-clock timing this class is used to benchmark. All ``f_best``
         arguments and ``predict`` results are in the original (raw) units;
         standardization is applied internally.
+    batch_liar : str
+        Fantasy ("liar") used by ``suggest_batch`` in the Kriging-Believer loop:
+        ``"kb"`` (default) = posterior mean (classic, neutral); ``"pessimistic"``
+        = mean + ``batch_kappa``·std (suppresses re-picks and spreads the batch —
+        recommended for multimodal objectives); ``"cl"`` = worst observed value
+        (constant-liar). Default is ``"kb"`` for backward-compatible batch output;
+        try ``"pessimistic"`` when batch diversity matters.
+    batch_kappa : float
+        Pessimism coefficient for ``batch_liar="pessimistic"`` (default 1.0).
     """
 
     def __init__(self, n_dim, kernel="matern52", noise=1e-4,
@@ -68,7 +77,8 @@ class OptimizerV2:
                  n_sobol_candidates=2048, n_local_starts=5,
                  max_local_iters=20,
                  optimize_noise=True, noise_reopt_interval=10,
-                 y_standardize=True):
+                 y_standardize=True,
+                 batch_liar="kb", batch_kappa=1.0):
         # When optimize_noise=True, use joint L-BFGS noise learning
         # instead of the legacy alternating grid search.
         self._gp = GP(n_dim, kernel=kernel, noise=noise,
@@ -96,6 +106,14 @@ class OptimizerV2:
         self._y_standardize = y_standardize
         self._y_mean = 0.0
         self._y_std = 1.0
+
+        # Batch (Kriging-Believer) fantasy strategy — the "liar":
+        #   "kb"          : fantasy = posterior mean (neutral; classic KB)
+        #   "pessimistic" : fantasy = mean + kappa * std (suppresses re-picks,
+        #                   spreads the batch; better on multimodal objectives)
+        #   "cl"          : fantasy = worst observed value (constant-liar)
+        self._batch_liar = batch_liar
+        self._batch_kappa = batch_kappa
 
         # Tighten bounds to [-3, 3] (GPFastR-style, prevents extreme hyperparams)
         n_theta = self._gp.n_theta
@@ -300,16 +318,59 @@ class OptimizerV2:
         dmin = np.sqrt(((cand[:, None, :] - E[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
         return cand[int(np.argmax(dmin))].copy()
 
+    # ── Batch BO: Thompson sampling ──────────────────────────────
+
+    def _suggest_batch_ts(self, batch_size, bounds, seed=None):
+        """Thompson-sampling batch over a Sobol candidate set (marginal TS).
+
+        Draw `batch_size` independent posterior samples and take the minimizer of
+        each. Naturally diverse; no fantasy/rollback. Works in the GP's
+        standardized target space (the target transform is monotone, so the
+        minimizer is unchanged).
+
+        Deterministic given the GP state: when ``seed`` is None it is derived
+        from the current training size, so a call reproduces exactly while still
+        varying naturally across BO iterations (the training set grows). Pass an
+        explicit ``seed`` to override.
+        """
+        d = self._n_dim
+        if bounds is None:
+            bounds = np.column_stack([np.zeros(d), np.ones(d)])
+        else:
+            bounds = np.asarray(bounds, dtype=np.float64)
+        lb, ub = bounds[:, 0], bounds[:, 1]
+
+        s = int(seed) if seed is not None else int(self.n_train)
+
+        # Candidate pool (cap for speed; TS quality is not sensitive to a huge M).
+        M = min(self._n_sobol_candidates, 1024)
+        try:
+            from scipy.stats.qmc import Sobol
+            U = Sobol(d, scramble=True, seed=s).random(M)
+        except ImportError:
+            U = np.random.default_rng(s).random((M, d))
+        X_cand = lb + U * (ub - lb)
+
+        mu, sd = self._gp.predict(X_cand)          # standardized-space posterior
+        sd = np.maximum(sd, 1e-12)
+        rng = np.random.default_rng(s)
+
+        batch, chosen = [], set()
+        for _ in range(batch_size):
+            sample = mu + sd * rng.standard_normal(M)   # one posterior draw
+            order = np.argsort(sample)                   # ascending (minimize)
+            for idx in order:
+                if idx not in chosen:                    # keep the batch distinct
+                    chosen.add(int(idx))
+                    batch.append(X_cand[idx].copy())
+                    break
+        return batch
+
     # ── Batch BO: Kriging Believer ───────────────────────────────
 
-    def suggest_batch(self, batch_size, f_best=None, acq="ei", bounds=None):
-        """Suggest a batch of points using Kriging Believer strategy.
-
-        Algorithm (from GPFastR):
-        1. Select point via suggest()
-        2. Fantasy: add (x, GP_mean(x)) as pseudo-observation via rank-1 update
-        3. Repeat for batch_size points
-        4. Rollback: restore GP to original state
+    def suggest_batch(self, batch_size, f_best=None, acq="ei", bounds=None,
+                      strategy="kb", seed=None):
+        """Suggest a batch of points for parallel evaluation.
 
         Parameters
         ----------
@@ -318,15 +379,30 @@ class OptimizerV2:
         f_best : float or None
             Current best value.
         acq : str
-            Acquisition function.
+            Acquisition function (Kriging-Believer path).
         bounds : array-like or None
             Search bounds.
+        strategy : str
+            ``"kb"`` (default): Kriging-Believer greedy loop with the configured
+            ``batch_liar``. ``"ts"``: Thompson sampling — draw ``batch_size``
+            independent posterior samples over a Sobol candidate set and take the
+            minimizer of each. TS needs no fantasy/rollback and is diverse by
+            construction (this is the cheap *marginal* TS: samples use the
+            per-point posterior mean/std, not the joint covariance).
+        seed : int or None
+            Random seed for the ``"ts"`` strategy (Sobol scramble + posterior
+            draws). When None, a seed is derived from the current training size,
+            so TS is deterministic given the GP state yet varies across BO
+            iterations. Ignored by the (deterministic) ``"kb"`` strategy.
 
         Returns
         -------
         batch : list of ndarray
             Batch of suggested points.
         """
+        if strategy == "ts":
+            return self._suggest_batch_ts(batch_size, bounds, seed=seed)
+
         if f_best is None and self._y is not None:
             f_best = float(np.min(self._y))
 
@@ -344,9 +420,17 @@ class OptimizerV2:
         current_f_best_t = (self._transform_y_single(f_best)
                             if f_best is not None else 0.0)
 
+        # Worst standardized target — only needed by the constant-liar strategy.
+        # Use the stored transform params (transform is monotone, so the worst
+        # raw target maps to the worst standardized target); avoids the
+        # side-effect of _transform_y recomputing y_mean/y_std.
+        worst_t = (self._transform_y_single(float(np.max(self._y)))
+                   if (self._batch_liar == "cl" and self._y is not None) else 0.0)
+
         batch = []
         n_fantasies = 0
         degenerate = False
+        n_before = self._gp.n_train   # for the O(N^2) truncate rollback (Fix 4)
 
         for i in range(batch_size):
             x_next = self._optimize_ei(current_f_best_t, acq=acq, bounds=bounds)
@@ -360,19 +444,28 @@ class OptimizerV2:
 
             batch.append(x_next.copy())
 
-            # Fantasy: believe the GP's posterior mean at the chosen point,
-            # then inject it as a pseudo-observation via a cheap rank-1 update.
-            mu, _ = self._gp.predict(x_next.reshape(1, -1))
-            y_fantasy_t = mu[0]  # already in standardized space
+            # Fantasy ("liar"): assign a believed outcome at the chosen point and
+            # inject it as a pseudo-observation via a cheap rank-1 update, so the
+            # next pick sees suppressed acquisition there. All in standardized space.
+            mu, sd = self._gp.predict(x_next.reshape(1, -1))
+            if self._batch_liar == "kb":
+                y_fantasy_t = mu[0]                              # neutral liar
+            elif self._batch_liar == "cl":
+                y_fantasy_t = worst_t                            # constant-liar
+            else:  # "pessimistic": mean nudged upward -> spreads the batch
+                y_fantasy_t = mu[0] + self._batch_kappa * sd[0]
             self._gp.update(x_next, y_fantasy_t)
             n_fantasies += 1
 
             if y_fantasy_t < current_f_best_t:
                 current_f_best_t = y_fantasy_t
 
-        # Rollback: restore the GP to its pre-fantasy state.
-        if self._X is not None and n_fantasies > 0:
-            self._gp.fit(self._X, self._transform_y(self._y), n_restarts=1)
+        # Rollback: drop the fantasy points and rebuild (Fix 4). Because
+        # gp.update() only appends rows and leaves the original data, y_mean and
+        # hyperparameters untouched, truncating back to n_before restores the
+        # exact pre-batch state in O(N^2) — no hyperopt, no hyperparameter drift.
+        if n_fantasies > 0:
+            self._gp.truncate(n_before)
 
         if degenerate:
             import warnings

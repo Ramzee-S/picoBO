@@ -22,7 +22,7 @@ from .minimize import minimize
 from .cobo_adapter import PicoBOSurrogate
 from ._selftest import verify_numerics
 
-__version__ = "0.4.0.1"
+__version__ = "0.4.0.2"
 __all__ = [
     "GP",
     "Optimizer",

@@ -246,6 +246,15 @@ class GP:
     def recompute(self):
         _c.gp_recompute(self._ptr)
 
+    def truncate(self, n):
+        """Roll the training set back to its first ``n`` points and rebuild.
+
+        Undoes fantasy rank-1 :meth:`update` calls (batch acquisition) without a
+        full re-fit: keeps the current hyperparameters and ``y_mean``, so it is
+        cheaper than :meth:`fit` and introduces no hyperparameter drift.
+        """
+        return _c.gp_truncate(self._ptr, c_int(int(n)))
+
     def set_refit_strategy(self, strategy, interval=5):
         strategies = {"full": 0, "warm": 1, "none": 2, "periodic": 3}
         _c.gp_set_refit_strategy(self._ptr,
@@ -290,6 +299,18 @@ class GP:
         _c.gp_acquisition_ei(self._ptr, _ptr(X_cand), c_int(M),
                              c_double(f_best), _ptr(ei))
         return ei
+
+    def ei_value_grad(self, x, f_best):
+        """Expected Improvement and its analytical gradient at a single point.
+
+        Returns ``(ei, grad)`` where ``grad`` is ``d(EI)/dx`` (shape ``(n_dim,)``)
+        in the original input space.
+        """
+        x = np.ascontiguousarray(x, dtype=np.float64).ravel()
+        grad = np.empty(x.size, dtype=np.float64)
+        ei = _c.gp_ei_value_grad(self._ptr, _ptr(x), c_double(float(f_best)),
+                                 _ptr(grad))
+        return ei, grad
 
     def acquisition_lcb(self, X_cand, kappa=2.0):
         X_cand = np.asfortranarray(X_cand, dtype=np.float64)

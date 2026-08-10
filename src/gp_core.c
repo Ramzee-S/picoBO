@@ -1278,6 +1278,26 @@ gp_update_batch(gp_model_t* model,
     return lml;
 }
 
+int
+gp_truncate(gp_model_t* model, int n)
+{
+    /* Roll the active training set back to its first `n` points. gp_update
+     * appends fantasy points at rows >= N_old and leaves the original rows,
+     * y_mean and hyperparameters untouched, so simply lowering N and rebuilding
+     * the decomposition restores the exact pre-update state. */
+    if (n < 0) n = 0;
+    if (n >= model->N) return model->N;   /* nothing to undo */
+
+    model->N = n;
+    if (n == 0) {
+        model->fitted = 0;
+        model->lml = 0.0;
+        return 0;
+    }
+    gp_recompute(model);   /* keeps current theta / y_mean; no hyperopt */
+    return model->N;
+}
+
 void
 gp_recompute(gp_model_t* model)
 {
