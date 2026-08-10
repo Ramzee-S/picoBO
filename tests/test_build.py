@@ -37,7 +37,7 @@ class TestLibraryLoad:
     def test_import_picobo(self):
         from picobo import (GP, Optimizer, OptimizerV2, minimize,
                             PicoBOSurrogate, __version__)
-        assert __version__ == "0.4.0"
+        assert __version__ == "0.4.0.1"
 
     def test_create_destroy(self):
         from picobo import GP
@@ -349,6 +349,43 @@ class TestPicoBOExtras:
             lambda x: float(np.sum((np.asarray(x) - 0.5) ** 2)),
             d=2, budget=30, seed=42)
         assert result["best_y"] < 0.05, f"best_y={result['best_y']:.6f}"
+
+    def test_v2_suggest_batch_is_diverse_on_wide_range(self, rng):
+        """Regression (Issue01): suggest_batch must return DISTINCT points on
+        an objective with a large output range. Without target standardization
+        EI collapses to ~0 and the batch degenerated to q identical points."""
+        from picobo import OptimizerV2
+
+        def rosenbrock(x):
+            x = np.asarray(x)
+            return float((1 - x[0]) ** 2 + 100 * (x[1] - x[0] ** 2) ** 2)
+
+        bounds = np.array([[-2.0, 2.0], [-2.0, 2.0]])
+        U = rng.random((8, 2))
+        X = bounds[:, 0] + U * (bounds[:, 1] - bounds[:, 0])
+        y = np.array([rosenbrock(x) for x in X])  # spans ~[0, few thousand]
+
+        opt = OptimizerV2(n_dim=2, kernel="matern52")  # y_standardize on by default
+        opt.tell(X, y)
+        batch = np.array(opt.suggest_batch(4, f_best=float(y.min()), bounds=bounds))
+
+        assert batch.shape == (4, 2)
+        # Not all identical, and no two points coincide.
+        assert not np.allclose(batch, batch[0]), "batch collapsed to identical points"
+        from scipy.spatial.distance import pdist
+        assert pdist(batch).min() > 1e-6, "batch contains duplicate points"
+
+    def test_v2_predict_returns_raw_units(self, rng):
+        """With y_standardize on, predict() must report in original units."""
+        from picobo import OptimizerV2
+        X = rng.random((20, 2))
+        y = 1000.0 * np.sum((X - 0.5) ** 2, axis=1) + 500.0  # shifted/scaled
+        opt = OptimizerV2(n_dim=2, kernel="matern52")
+        opt.tell(X, y)
+        mu, std = opt.predict(X)
+        # Predictions should land in the objective's range, not standardized ~[-2,2].
+        assert mu.max() > 100.0 and mu.min() > 0.0
+        assert np.all(std >= 0)
 
     def test_cobo_adapter_interface(self, rng):
         from picobo import PicoBOSurrogate
