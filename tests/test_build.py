@@ -37,7 +37,17 @@ class TestLibraryLoad:
     def test_import_picobo(self):
         from picobo import (GP, Optimizer, OptimizerV2, minimize,
                             PicoBOSurrogate, __version__)
-        assert __version__ == "0.4.0.2"
+        # Version-agnostic: must match pyproject.toml when available (repo
+        # checkout), and always look like a version string — a hard-coded
+        # literal here broke on every release bump.
+        import re
+        from pathlib import Path
+        assert re.fullmatch(r"\d+(\.\d+)+", __version__)
+        pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        if pyproject.is_file():
+            m = re.search(r'^version *= *"([^"]+)"', pyproject.read_text(),
+                          re.MULTILINE)
+            assert m and m.group(1) == __version__
 
     def test_create_destroy(self):
         from picobo import GP
