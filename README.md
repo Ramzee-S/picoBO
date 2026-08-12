@@ -136,6 +136,61 @@ for _ in range(80):
     best = min(best, y_next)
 ```
 
+### Batch & asynchronous BO — `suggest_batch` / `tell_batch`
+
+When several evaluations can run at once (a cluster, several rigs, parallel
+simulations), ask for a whole batch and feed the results back in one call:
+
+```python
+from picobo import OptimizerV2
+import numpy as np
+
+opt = OptimizerV2(n_dim=5)
+opt.tell(X, y)
+
+batch = opt.suggest_batch(4, strategy="bucb")     # 4 diverse points
+ys = [objective(x) for x in batch]                # evaluate in parallel
+opt.tell_batch(np.asarray(batch), np.asarray(ys)) # ONE refit decision per batch
+
+x_next = opt.suggest(pending=X_in_flight)         # asynchronous workers:
+                                                  # fantasize in-flight points
+```
+
+Batch strategies (`OptimizerV2.suggest_batch(..., strategy=...)`):
+
+| Strategy | Idea | Relative cost |
+|----------|------|---------------|
+| `"kb"` (default) | Kriging Believer: greedy EI + fantasy updates; liar via `batch_liar` (`"kb"` mean / `"cl"` worst / `"pessimistic"` mean+κσ) | q C-level EI optimizations |
+| `"bucb"` | GP-BUCB: greedy LCB with variance-only hallucination; `kappa=None` = GP-UCB schedule | q C-level LCB optimizations |
+| `"ts"` | Marginal Thompson sampling over a Sobol pool | cheapest |
+| `"ts_joint"` | Joint-covariance Thompson sampling over the pool | pool covariance + Cholesky |
+| `"ts_rff"` | Pathwise Thompson sampling: RFF posterior sample paths, minimized continuously (also the natural basis for async BO) | one N×N solve per batch |
+| `"lp"` | Local penalization (González-style Lipschitz exclusion) | one EI sweep |
+| `"qei"` | Greedy Monte-Carlo qEI over the top-EI pool (submodular greedy) | one pool covariance |
+
+`Optimizer` (the transform-rich class) supports `"kb"` (a greedy fantasy loop
+around its own configured acquisition stack) and `"ts_rff"`; use `OptimizerV2`
+for the full menu.
+
+Notes for batch use:
+
+- `tell_batch` adds all q points as **one block Cholesky update** (falls back
+  to rank-1 updates automatically) and makes at most one warm refit per batch.
+  With the `"periodic"` refit strategy, pick `refit_interval` as a multiple of
+  the batch size q to control the refit cadence (e.g. `interval=2*q` = refit
+  every second batch); the default (5) with q=4 refits nearly every batch.
+- Fantasy updates inside `suggest_batch`/`suggest(pending=...)` never trigger
+  refits and are rolled back exactly (O(N²) truncate).
+- **Reproducibility:** stochastic strategies derive their seeds from the
+  observed data plus an optional `seed=` constructor salt — a run reproduces
+  exactly, while study repetitions with different initial designs decorrelate.
+  A per-call `seed=` overrides both. `picobo.seed_rng(s)` additionally makes
+  the C hyperparameter fits bit-reproducible.
+- **Throughput:** on many-core machines, pin BLAS to one thread
+  (`OPENBLAS_NUM_THREADS=1`) for the small matrices BO uses, and parallelize
+  across runs by process — a full 200-evaluation 4-D run then costs well under
+  a second of BO overhead.
+
 ### Raw Gaussian process — `GP`
 
 ```python
@@ -148,10 +203,15 @@ gp.fit(X, y, n_restarts=3)
 
 mean, std = gp.predict(X[:10])          # posterior
 gp.update(np.random.rand(5), 0.1)       # rank-1 incremental update, O(N^2)
+mean, cov = gp.predict_full_cov(X[:10]) # joint posterior (full covariance)
 print("LOO R^2 =", gp.diagnostics()["loo_r2"])
 ```
 
-Set `learn_noise=True` to jointly learn the observation noise on noisy problems.
+Set `learn_noise=True` to jointly learn the observation noise on noisy
+problems. `gp.update_batch(X_new, y_new)` adds several points via one block
+Cholesky extension; `picobo.seed_rng(s)` makes fits bit-reproducible. For
+coherent posterior *sample paths* (pathwise Thompson sampling), see
+`picobo.PathwiseSampler`.
 
 ## Batched use
 
@@ -167,9 +227,10 @@ unconstrained use.
 | Layer | Class / function | Use case |
 |-------|------------------|----------|
 | `picobo.minimize()` | One-line BO | Quick experiments, simple objectives |
-| `picobo.Optimizer` | Full-control BO loop | Ask/tell, quality enhancements (recommended) |
-| `picobo.OptimizerV2` | Simpler BO loop | Matérn 5/2, pure EI, no transforms |
+| `picobo.Optimizer` | Full-control BO loop | Ask/tell, quality enhancements (recommended); batch via `kb`/`ts_rff` |
+| `picobo.OptimizerV2` | Simpler BO loop | Matérn 5/2, pure EI, no transforms; full batch-strategy menu |
 | `picobo.GP` | Raw GP | Custom pipelines, fitting/prediction only |
+| `picobo.PathwiseSampler` | Posterior sample paths | Pathwise (RFF) Thompson sampling, custom batch/async schemes |
 
 ## Configuration reference
 
@@ -177,20 +238,23 @@ unconstrained use.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `kernel` | `"matern32"` | `'rbf'`, `'matern32'`, `'matern52'` |
+| `kernel` | `"matern52"` | `'rbf'`, `'matern32'`, `'matern52'` |
 | `noise` | `1e-4` | Initial observation-noise variance |
 | `refit_strategy` | `"periodic"` | `'full'`, `'warm'`, `'periodic'`, `'none'` |
-| `refit_interval` | `5` | Refit every K-th step (for `'periodic'`) |
-| `n_restarts` | `2` | L-BFGS restarts for hyperparameter optimization |
+| `refit_interval` | `5` | Refit every K-th update (for `'periodic'`) |
+| `n_restarts` | `3` | L-BFGS restarts for hyperparameter optimization |
 | `optimize_noise` | `True` | Jointly learn noise variance via L-BFGS |
 | `power_transform` | `True` | Yeo-Johnson power transform on targets |
 | `y_standardize` | `True` | Zero-mean, unit-variance target standardization |
-| `acq_strategy` | `"ei_ts"` | `'ei'`, `'lcb'`, `'ei_lcb'`, `'ts'`, `'ei_ts'` |
+| `acq_strategy` | `"ei_ts"` | `'ei'`, `'lcb'`, `'ei_lcb'`, `'ei_lcb_adaptive'`, `'ts'`, `'ei_ts'`, `'portfolio'` |
+| `seed` | `None` | Seed salt for stochastic sampling (TS acquisition, batch strategies) |
 
 **Refit strategies** trade speed for accuracy. `"periodic"` (the default) does an
-O(N²) rank-1 update each step and a full O(N³) hyperparameter refit every K-th
-step — the best speed/quality balance for small budgets. `"none"` is fastest
-(rank-1 only); `"full"` is most accurate (full refit every step).
+O(N²) rank-1 update each step and a warm hyperparameter refit every K-th
+update — the best speed/quality balance for small budgets. `"none"` is fastest
+(rank-1 only); `"full"` is most accurate (full multi-restart refit every step).
+`tell_batch` advances the counter by the batch size and refits at most once per
+batch.
 
 ## How it works
 
@@ -199,9 +263,10 @@ Python API (picobo.minimize / Optimizer / GP)
       |  ctypes, zero-copy numpy arrays
 C library (libpicobo.so)
   Kernels ...... RBF, Matérn 3/2, Matérn 5/2 (isotropic/grouped/full ARD, SIMD)
-  Cholesky ..... LAPACK dpotrf + rank-1 update (O(N^2) incremental)
-  Hyperopt ..... embedded L-BFGS-B with analytical gradients
+  Cholesky ..... LAPACK dpotrf + rank-1/block rank-q updates, O(N^2) truncate
+  Hyperopt ..... embedded L-BFGS-B with analytical gradients, seedable RNG
   Acquisition .. EI/LCB/PI + Sobol screening + multi-start L-BFGS, all in C
+  Posterior .... mean/std and joint full covariance (basis for TS / qEI)
   LOO .......... analytical O(N) cross-validation
       |
 External: OpenBLAS/MKL (BLAS/LAPACK), L-BFGS-B (Fortran)

@@ -28,6 +28,17 @@ void picobo_seed_rng(unsigned int seed)
         rng_state = 0x123456789ABCDEF0ULL;
 }
 
+/* ── gp_seed_rng (public) ───────────────────────────────────────
+ * Seed the library-global RNG used by hyperparameter-optimization
+ * restarts. Fits are deterministic given the data and a seed set
+ * immediately beforehand; without seeding, consecutive fits consume
+ * successive draws from the shared stream and may land on slightly
+ * different (equally valid) hyperparameters. */
+void gp_seed_rng(unsigned int seed)
+{
+    picobo_seed_rng(seed);
+}
+
 /* ── picobo_rand_uniform ────────────────────────────────────── */
 double picobo_rand_uniform(double lo, double hi)
 {

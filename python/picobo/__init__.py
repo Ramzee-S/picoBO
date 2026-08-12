@@ -15,20 +15,23 @@ Layers:
     picobo.minimize    one-call BO loop
 """
 
-from .engine import GP
+from .engine import GP, seed_rng
 from .optimizer import Optimizer
 from .optimizer_v2 import OptimizerV2
 from .minimize import minimize
 from .cobo_adapter import PicoBOSurrogate
+from .pathwise import PathwiseSampler
 from ._selftest import verify_numerics
 
-__version__ = "0.4.0.2"
+__version__ = "0.4.0.3"
 __all__ = [
     "GP",
     "Optimizer",
     "OptimizerV2",
     "minimize",
     "PicoBOSurrogate",
+    "PathwiseSampler",
+    "seed_rng",
     "verify_numerics",
 ]
 

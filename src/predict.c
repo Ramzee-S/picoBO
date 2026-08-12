@@ -120,6 +120,104 @@ gp_predict(const gp_model_t* model,
     free(X_test_norm);
 }
 
+/* ── gp_predict_full_cov ─────────────────────────────────────────────
+ * Joint posterior over M test points:
+ *   mean = K_*' alpha + y_mean                       (length M)
+ *   cov  = K_** - V' V,  V = L^{-1} K_*              (M x M, column-major)
+ *
+ * cov is the LATENT covariance (no observation noise on the diagonal),
+ * consistent with gp_predict's std. This is the primitive behind joint
+ * Thompson sampling and q-point (batch) acquisition functions.
+ * Cost: O(N^2 M) for the triangular solve + O(N M^2) for the syrk;
+ * intended for modest M (batch sizes / candidate sets), not M ~ N >> 100.
+ */
+void
+gp_predict_full_cov(const gp_model_t* model,
+                    const double* X_test, int M,
+                    double* mean_out, double* cov_out)
+{
+    const int N = model->N;
+    const int N_alloc = model->N_alloc;
+    const int D = model->D;
+
+    if (!model->fitted || N == 0 || M == 0) {
+        for (int m = 0; m < M; m++) mean_out[m] = 0.0;
+        if (cov_out)
+            for (size_t k = 0; k < (size_t)M * M; k++) cov_out[k] = 0.0;
+        return;
+    }
+
+    /* Normalize X_test if X-normalization is active */
+    const double* X_test_eff = X_test;
+    double* X_test_norm = NULL;
+    if (model->normalize_X) {
+        X_test_norm = (double*)malloc((size_t)M * (size_t)D * sizeof(double));
+        if (!X_test_norm) goto fail;
+        for (int d = 0; d < D; d++)
+            for (int m = 0; m < M; m++)
+                X_test_norm[m + (size_t)d * M] =
+                    (X_test[m + (size_t)d * M] - model->X_min[d])
+                    / model->X_range[d];
+        X_test_eff = X_test_norm;
+    }
+
+    {
+        double* k_star = (double*)malloc((size_t)N * (size_t)M * sizeof(double));
+        if (!k_star) { free(X_test_norm); goto fail; }
+
+        kernel_cross(model, model->X, N, N_alloc,
+                     X_test_eff, M, M,
+                     k_star, N);
+
+        /* Posterior mean */
+        {
+            const char trans = 'T';
+            const double one = 1.0, zero = 0.0;
+            const int inc1 = 1;
+            int n_rows = N, n_cols = M;
+            dgemv_(&trans, &n_rows, &n_cols, &one, k_star, &n_rows,
+                   model->alpha, &inc1, &zero, mean_out, &inc1);
+        }
+        for (int m = 0; m < M; m++)
+            mean_out[m] += model->y_mean;
+
+        if (cov_out) {
+            /* Prior test covariance K_** (full symmetric fill) */
+            kernel_matrix(model, X_test_eff, M, M,
+                          X_test_eff, M, M,
+                          1 /* symmetric */, cov_out, M);
+
+            /* V = L^{-1} K_*  (in-place on k_star) */
+            {
+                const double one = 1.0;
+                int n = N, m = M;
+                int lda = N_alloc, ldb = N;
+                dtrsm_("L", "L", "N", "N", &n, &m, &one,
+                       model->L, &lda, k_star, &ldb);
+            }
+
+            /* cov = K_** - V' V  (dsyrk on lower triangle, then mirror) */
+            {
+                const double neg1 = -1.0, one = 1.0;
+                int m = M, k = N;
+                dsyrk_("L", "T", &m, &k, &neg1, k_star, &k, &one, cov_out, &m);
+            }
+            for (int j = 0; j < M; j++)
+                for (int i = j + 1; i < M; i++)
+                    cov_out[j + (size_t)i * M] = cov_out[i + (size_t)j * M];
+        }
+
+        free(k_star);
+        free(X_test_norm);
+        return;
+    }
+
+fail:
+    for (int m = 0; m < M; m++) mean_out[m] = 0.0;
+    if (cov_out)
+        for (size_t k = 0; k < (size_t)M * M; k++) cov_out[k] = 0.0;
+}
+
 void
 gp_predict_mean(const gp_model_t* model,
                 const double* X_test, int M,

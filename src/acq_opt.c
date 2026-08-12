@@ -5,6 +5,10 @@
  *   Phase 1: Quasi-random screening (Sobol default, Halton option)
  *   Phase 2: Multi-start refinement (coordinate perturbation OR L-BFGS-B)
  *
+ * Supports two objectives through one shared driver:
+ *   EI  (maximize; internally minimizes -EI)      — gp_optimize_ei
+ *   LCB (minimize mu - kappa*sigma directly)      — gp_optimize_lcb
+ *
  * All in C. Zero Python callbacks.
  */
 
@@ -47,69 +51,38 @@ static void halton_generate(double *X_out, int M, int D, int lda, int offset) {
     }
 }
 
-/* ── EI evaluation helpers ───────────────────────────────────── */
+/* ── Objective descriptor ─────────────────────────────────────── */
+/* The driver minimizes obj(x):
+ *   EI mode  : obj = -EI(x)             (params: f_best)
+ *   LCB mode : obj = mu(x) - kappa*sigma(x)   (params: kappa)   */
 
-static double neg_ei_at(gp_model_t *model, const double *x, double f_best) {
-    double mean, std;
-    gp_predict(model, x, 1, &mean, &std);
-    if (std < 1e-12) {
-        return (mean < f_best) ? -(f_best - mean) : 0.0;
-    }
-    double z = (f_best - mean) / std;
-    return -((f_best - mean) * normal_cdf(z) + std * normal_pdf(z));
-}
+typedef struct {
+    int    is_lcb;   /* 0 = EI, 1 = LCB */
+    double f_best;   /* EI only */
+    double kappa;    /* LCB only */
+} acq_obj_t;
 
-/* Finite-difference gradient with central differences */
-static double neg_ei_and_grad(
-    gp_model_t *model, const double *x, double f_best,
-    double *grad, int D, const double *lb, const double *ub
-) {
-    double f0 = neg_ei_at(model, x, f_best);
-    if (grad == NULL) return f0;
-
-    double x_p[PICOBO_MAX_DIM];
-    memcpy(x_p, x, D * sizeof(double));
-
-    for (int j = 0; j < D; j++) {
-        double h = 1e-5 * (ub[j] - lb[j]);
-        if (h < 1e-12) h = 1e-7;
-        double orig = x_p[j];
-        double x_lo = fmax(orig - h, lb[j]);
-        double x_hi = fmin(orig + h, ub[j]);
-        double actual_h = x_hi - x_lo;
-        if (actual_h < 1e-15) { grad[j] = 0.0; continue; }
-
-        x_p[j] = x_hi;
-        double f_hi = neg_ei_at(model, x_p, f_best);
-        x_p[j] = x_lo;
-        double f_lo = neg_ei_at(model, x_p, f_best);
-        x_p[j] = orig;
-        grad[j] = (f_hi - f_lo) / actual_h;
-    }
-    return f0;
-}
-
-/* ── Analytical EI value + gradient ──────────────────────────────
+/* ── Shared posterior value+gradient core ─────────────────────────
  *
- * EI(x) = (f_best - mu)·Phi(z) + sigma·phi(z),  z = (f_best - mu)/sigma
- * with the standard envelope identity dEI = -Phi(z)·dmu + phi(z)·dsigma
- * (the terms through z cancel). We need dmu/dx and dsigma/dx:
+ * Computes mu(x), sigma(x) and (optionally) dmu/dx, dvar/dx at a single
+ * point x in the ORIGINAL input space, using the model's Cholesky factor.
  *   dmu/dx_j   = sum_i alpha_i · dk_i/dx_j
  *   dvar/dx_j  = -2 · sum_i beta_i · dk_i/dx_j,  beta = K^{-1} k_s
- *   dsigma/dx_j = dvar/dx_j / (2·sigma)
  * For picoBO's kernels (r2 = sum_d inv_ls2[d]·Δ_d², Δ_d = xn_d - Xn_id):
  *   dk_i/dxn_j = C_i · inv_ls2[j] · Δ_ij, with
  *     RBF : C_i = -k_i
  *     M52 : C_i = -sv·(5/3)·(1 + sqrt5·r)·e^{-sqrt5·r}
  *     M32 : C_i = -3·sv·e^{-sqrt3·r}
  * A trailing chain-rule factor 1/X_range[j] maps the gradient back to the
- * original (un-normalized) input space. Matches gp_predict's mean/var exactly.
+ * original (un-normalized) input space. Matches gp_predict exactly.
+ *
+ * Returns 0 on success, -1 on allocation failure (outputs untouched).
  */
-static double neg_ei_and_grad_analytic(
-    gp_model_t *model, const double *x, double f_best,
-    double *grad, int D, const double *lb, const double *ub
-) {
-    (void)lb; (void)ub;
+static int
+posterior_value_grad(gp_model_t *model, const double *x,
+                     double *mu_out, double *var_out,
+                     double *dmu, double *dvar, int D)
+{
     const int N = model->N;
     const int N_alloc = model->N_alloc;
     const double sv = model->signal_var;
@@ -125,7 +98,7 @@ static double neg_ei_and_grad_analytic(
     double *beta = (double *)malloc((size_t)N * sizeof(double));
     if (!k_s || !Cvec || !v || !beta) {
         free(k_s); free(Cvec); free(v); free(beta);
-        return neg_ei_at(model, x, f_best);   /* fall back to value-only */
+        return -1;
     }
 
     for (int i = 0; i < N; i++) {
@@ -167,31 +140,96 @@ static double neg_ei_and_grad_analytic(
     {
         const int inc = 1;
         dtrsv_("L", "N", "N", &N, model->L, &N_alloc, v, &inc);
-        for (int i = 0; i < N; i++) beta[i] = v[i];
-        dtrsv_("L", "T", "N", &N, model->L, &N_alloc, beta, &inc);
+        if (dvar) {
+            for (int i = 0; i < N; i++) beta[i] = v[i];
+            dtrsv_("L", "T", "N", &N, model->L, &N_alloc, beta, &inc);
+        }
     }
     double vv = 0.0;
     for (int i = 0; i < N; i++) vv += v[i] * v[i];
     double var = kernel_self(model) - vv;
+    if (var < 0.0) var = 0.0;
+
+    *mu_out = mu;
+    *var_out = var;
+
+    if (dmu || dvar) {
+        for (int j = 0; j < D; j++) {
+            double sa = 0.0, sb = 0.0;
+            for (int i = 0; i < N; i++) {
+                double dlt = xn[j] - model->X[i + (size_t)j * N_alloc];
+                double wc = Cvec[i] * dlt;
+                sa += model->alpha[i] * wc;
+                if (dvar) sb += beta[i] * wc;
+            }
+            double scale = model->normalize_X ? 1.0 / model->X_range[j] : 1.0;
+            if (dmu)  dmu[j]  = model->inv_ls2[j] * sa * scale;
+            if (dvar) dvar[j] = -2.0 * model->inv_ls2[j] * sb * scale;
+        }
+    }
+
+    free(k_s); free(Cvec); free(v); free(beta);
+    return 0;
+}
+
+/* ── Objective value (no gradient), via gp_predict ────────────── */
+
+static double acq_value_at(gp_model_t *model, const double *x,
+                           const acq_obj_t *obj) {
+    double mean, std;
+    gp_predict(model, x, 1, &mean, &std);
+
+    if (obj->is_lcb)
+        return mean - obj->kappa * std;
+
+    /* EI (negated for minimization) */
+    if (std < 1e-12)
+        return (mean < obj->f_best) ? -(obj->f_best - mean) : 0.0;
+    double z = (obj->f_best - mean) / std;
+    return -((obj->f_best - mean) * normal_cdf(z) + std * normal_pdf(z));
+}
+
+/* ── Objective value + analytic gradient ──────────────────────────
+ *
+ * EI:  EI = (f_best - mu)·Phi(z) + sigma·phi(z),  z = (f_best - mu)/sigma,
+ *      with the envelope identity dEI = -Phi(z)·dmu + phi(z)·dsigma
+ *      (the terms through z cancel). Returns -EI and d(-EI)/dx.
+ * LCB: LCB = mu - kappa·sigma; dLCB = dmu - kappa·dsigma.
+ * Both use dsigma = dvar / (2·sigma) with a degenerate-sigma guard.
+ */
+static double
+acq_value_grad(gp_model_t *model, const double *x,
+               const acq_obj_t *obj, double *grad, int D)
+{
+    double mu, var;
+    double dmu[PICOBO_MAX_DIM], dvar[PICOBO_MAX_DIM];
+
+    if (posterior_value_grad(model, x, &mu, &var,
+                             grad ? dmu : NULL,
+                             grad ? dvar : NULL, D) != 0)
+        return acq_value_at(model, x, obj);   /* fall back to value-only */
+
     double sigma = (var > 1e-24) ? sqrt(var) : 0.0;
 
-    double imp = f_best - mu;
-
-    if (sigma < 1e-12) {
-        /* Degenerate: EI ~ max(imp,0); grad ~ -dmu (through the imp term). */
-        double neg = (imp > 0.0) ? -imp : 0.0;
+    if (obj->is_lcb) {
         if (grad) {
             for (int j = 0; j < D; j++) {
-                double s = 0.0;
-                for (int i = 0; i < N; i++)
-                    s += model->alpha[i] * Cvec[i]
-                       * (xn[j] - model->X[i + (size_t)j * N_alloc]);
-                double dmu = model->inv_ls2[j] * s;
-                double scale = model->normalize_X ? 1.0 / model->X_range[j] : 1.0;
-                grad[j] = (imp > 0.0) ? (dmu * scale) : 0.0;  /* d(neg)/dx = dmu */
+                double dsig = (sigma > 1e-12) ? dvar[j] / (2.0 * sigma) : 0.0;
+                grad[j] = dmu[j] - obj->kappa * dsig;
             }
         }
-        free(k_s); free(Cvec); free(v); free(beta);
+        return mu - obj->kappa * sigma;
+    }
+
+    /* EI */
+    double imp = obj->f_best - mu;
+
+    if (sigma < 1e-12) {
+        /* Degenerate: EI ~ max(imp,0); grad ~ dmu (through the imp term). */
+        double neg = (imp > 0.0) ? -imp : 0.0;
+        if (grad)
+            for (int j = 0; j < D; j++)
+                grad[j] = (imp > 0.0) ? dmu[j] : 0.0;
         return neg;
     }
 
@@ -201,23 +239,11 @@ static double neg_ei_and_grad_analytic(
 
     if (grad) {
         for (int j = 0; j < D; j++) {
-            double sa = 0.0, sb = 0.0;
-            for (int i = 0; i < N; i++) {
-                double dlt = xn[j] - model->X[i + (size_t)j * N_alloc];
-                double wc = Cvec[i] * dlt;
-                sa += model->alpha[i] * wc;
-                sb += beta[i] * wc;
-            }
-            double dmu  = model->inv_ls2[j] * sa;
-            double dvar = -2.0 * model->inv_ls2[j] * sb;
-            double dsig = dvar / (2.0 * sigma);
-            double dEI  = -Phi * dmu + phi * dsig;          /* d(EI)/dxn_j */
-            double scale = model->normalize_X ? 1.0 / model->X_range[j] : 1.0;
-            grad[j] = -dEI * scale;                          /* d(neg_EI)/dx_j */
+            double dsig = dvar[j] / (2.0 * sigma);
+            double dEI  = -Phi * dmu[j] + phi * dsig;
+            grad[j] = -dEI;
         }
     }
-
-    free(k_s); free(Cvec); free(v); free(beta);
     return neg;
 }
 
@@ -227,8 +253,8 @@ static double neg_ei_and_grad_analytic(
 double gp_ei_value_grad(gp_model_t *model, const double *x,
                         double f_best, double *grad_out)
 {
-    double neg = neg_ei_and_grad_analytic(model, x, f_best, grad_out,
-                                          model->D, NULL, NULL);
+    acq_obj_t obj = {0, f_best, 0.0};
+    double neg = acq_value_grad(model, x, &obj, grad_out, model->D);
     if (grad_out)
         for (int j = 0; j < model->D; j++) grad_out[j] = -grad_out[j];
     return -neg;
@@ -244,7 +270,7 @@ static void fill_task_acq(char *task, const char *str, int len) {
 }
 
 static double acqopt_lbfgsb_single(
-    gp_model_t *model, double *x, double f_best,
+    gp_model_t *model, double *x, const acq_obj_t *obj,
     const double *lb, const double *ub, int D, int max_iter
 ) {
     int n = D, m = 8;
@@ -273,7 +299,7 @@ static double acqopt_lbfgsb_single(
                 &factr, &pgtol, wa, iwa, task, &iprint,
                 csave, lsave, isave, dsave, 60, 60);
         if (strncmp(task, "FG", 2) == 0) {
-            f = neg_ei_and_grad_analytic(model, x, f_best, g, D, lb, ub);
+            f = acq_value_grad(model, x, obj, g, D);
         } else if (strncmp(task, "NEW_X", 5) == 0) {
             if (++iter >= max_iter) fill_task_acq(task, "STOP", 60);
         } else {
@@ -292,10 +318,10 @@ static double acqopt_lbfgsb_single(
  * From GPFastR's acq/optimize.rs — simpler and more robust than L-BFGS.
  */
 static double acqopt_perturb_single(
-    gp_model_t *model, double *x, double f_best,
+    gp_model_t *model, double *x, const acq_obj_t *obj,
     const double *lb, const double *ub, int D, int max_iter
 ) {
-    double best_neg_ei = neg_ei_at(model, x, f_best);
+    double best_val = acq_value_at(model, x, obj);
     double x_try[PICOBO_MAX_DIM];
 
     for (int iter = 0; iter < max_iter; iter++) {
@@ -309,9 +335,9 @@ static double acqopt_perturb_single(
             /* Try positive perturbation */
             memcpy(x_try, x, D * sizeof(double));
             x_try[d] = fmin(x[d] + step, ub[d]);
-            double f_plus = neg_ei_at(model, x_try, f_best);
-            if (f_plus < best_neg_ei) {
-                best_neg_ei = f_plus;
+            double f_plus = acq_value_at(model, x_try, obj);
+            if (f_plus < best_val) {
+                best_val = f_plus;
                 memcpy(x, x_try, D * sizeof(double));
                 improved = 1;
                 continue;
@@ -319,9 +345,9 @@ static double acqopt_perturb_single(
 
             /* Try negative perturbation */
             x_try[d] = fmax(x[d] - step, lb[d]);
-            double f_minus = neg_ei_at(model, x_try, f_best);
-            if (f_minus < best_neg_ei) {
-                best_neg_ei = f_minus;
+            double f_minus = acq_value_at(model, x_try, obj);
+            if (f_minus < best_val) {
+                best_val = f_minus;
                 x[d] = x_try[d];
                 improved = 1;
             }
@@ -329,27 +355,27 @@ static double acqopt_perturb_single(
 
         if (!improved) break;  /* Converged */
     }
-    return best_neg_ei;
+    return best_val;
 }
 
-/* ── Public API ───────────────────────────────────────────────── */
+/* ── Shared optimization driver ───────────────────────────────── */
 
 /**
- * Optimize EI entirely in C.
+ * Optimize an acquisition objective entirely in C.
  *
  * Algorithm:
  *   1. Generate quasi-random candidates (Sobol or Halton)
- *   2. Batch-evaluate EI at all candidates
+ *   2. Batch-evaluate the acquisition at all candidates
  *   3. Take top-K candidates
  *   4. Refine each with L-BFGS-B or coordinate perturbation
  *   5. Return best of {screening best, refined points}
  *
- * Returns: best EI value (positive = improvement expected).
+ * Returns the best objective value (minimized: -EI or LCB).
  */
-double gp_optimize_ei(
+static double optimize_acq(
     gp_model_t *model,
     const double *lb, const double *ub,
-    double f_best,
+    const acq_obj_t *obj, int use_halton,
     int n_candidates, int n_local_starts, int max_lbfgs_iter,
     double *x_best_out
 ) {
@@ -358,8 +384,10 @@ double gp_optimize_ei(
 
     /* ── Step 1: Quasi-random candidates ── */
     double *X_cand = (double *)malloc(M * D * sizeof(double));
-    /* Default: Sobol. Set USE_HALTON=1 to use Halton instead. */
-    sobol_generate(X_cand, M, D, M, 1);
+    if (use_halton)
+        halton_generate(X_cand, M, D, M, 0);
+    else
+        sobol_generate(X_cand, M, D, M, 1);
 
     /* Scale [0,1] → [lb, ub] */
     for (int j = 0; j < D; j++) {
@@ -369,29 +397,34 @@ double gp_optimize_ei(
         }
     }
 
-    /* ── Step 2: Batch EI evaluation ── */
-    double *ei_vals = (double *)malloc(M * sizeof(double));
-    gp_acquisition_ei(model, X_cand, M, f_best, ei_vals);
+    /* ── Step 2: Batch evaluation (obj_vals: smaller = better) ── */
+    double *obj_vals = (double *)malloc(M * sizeof(double));
+    if (obj->is_lcb) {
+        gp_acquisition_lcb(model, X_cand, M, obj->kappa, obj_vals);
+    } else {
+        gp_acquisition_ei(model, X_cand, M, obj->f_best, obj_vals);
+        for (int i = 0; i < M; i++) obj_vals[i] = -obj_vals[i];
+    }
 
-    /* ── Step 3: Top-K selection ── */
+    /* ── Step 3: Top-K selection (lowest obj_vals) ── */
     int K = n_local_starts;
     if (K > M) K = M;
     int *top_idx = (int *)malloc(K * sizeof(int));
     for (int k = 0; k < K; k++) {
-        double best_val = -DBL_MAX;
+        double best_val = DBL_MAX;
         int best_i = 0;
         for (int i = 0; i < M; i++) {
             int skip = 0;
             for (int kk = 0; kk < k; kk++)
                 if (top_idx[kk] == i) { skip = 1; break; }
             if (skip) continue;
-            if (ei_vals[i] > best_val) { best_val = ei_vals[i]; best_i = i; }
+            if (obj_vals[i] < best_val) { best_val = obj_vals[i]; best_i = i; }
         }
         top_idx[k] = best_i;
     }
 
     /* Initialize best from screening */
-    double best_neg_ei = -ei_vals[top_idx[0]];
+    double best_obj = obj_vals[top_idx[0]];
     for (int j = 0; j < D; j++)
         x_best_out[j] = X_cand[top_idx[0] + j * M];
 
@@ -402,25 +435,41 @@ double gp_optimize_ei(
         for (int j = 0; j < D; j++)
             x_start[j] = X_cand[idx + j * M];
 
-        double neg_ei;
+        double val;
         if (max_lbfgs_iter > 0) {
             /* L-BFGS-B refinement (stronger, slower) */
-            neg_ei = acqopt_lbfgsb_single(
-                model, x_start, f_best, lb, ub, D, max_lbfgs_iter);
+            val = acqopt_lbfgsb_single(
+                model, x_start, obj, lb, ub, D, max_lbfgs_iter);
         } else {
             /* Coordinate perturbation (GPFastR-style, faster) */
-            neg_ei = acqopt_perturb_single(
-                model, x_start, f_best, lb, ub, D, 30);
+            val = acqopt_perturb_single(
+                model, x_start, obj, lb, ub, D, 30);
         }
 
-        if (neg_ei < best_neg_ei) {
-            best_neg_ei = neg_ei;
+        if (val < best_obj) {
+            best_obj = val;
             memcpy(x_best_out, x_start, D * sizeof(double));
         }
     }
 
-    free(X_cand); free(ei_vals); free(top_idx); free(x_start);
-    return -best_neg_ei;
+    free(X_cand); free(obj_vals); free(top_idx); free(x_start);
+    return best_obj;
+}
+
+/* ── Public API ───────────────────────────────────────────────── */
+
+double gp_optimize_ei(
+    gp_model_t *model,
+    const double *lb, const double *ub,
+    double f_best,
+    int n_candidates, int n_local_starts, int max_lbfgs_iter,
+    double *x_best_out
+) {
+    acq_obj_t obj = {0, f_best, 0.0};
+    double best = optimize_acq(model, lb, ub, &obj, 0,
+                               n_candidates, n_local_starts, max_lbfgs_iter,
+                               x_best_out);
+    return -best;   /* best EI value (positive = improvement expected) */
 }
 
 /**
@@ -433,59 +482,26 @@ double gp_optimize_ei_halton(
     int n_candidates, int n_local_starts, int max_lbfgs_iter,
     double *x_best_out
 ) {
-    int D = model->D;
-    int M = n_candidates;
+    acq_obj_t obj = {0, f_best, 0.0};
+    double best = optimize_acq(model, lb, ub, &obj, 1,
+                               n_candidates, n_local_starts, max_lbfgs_iter,
+                               x_best_out);
+    return -best;
+}
 
-    double *X_cand = (double *)malloc(M * D * sizeof(double));
-    halton_generate(X_cand, M, D, M, 0);
-
-    for (int j = 0; j < D; j++) {
-        double range = ub[j] - lb[j];
-        for (int i = 0; i < M; i++)
-            X_cand[i + j * M] = lb[j] + X_cand[i + j * M] * range;
-    }
-
-    double *ei_vals = (double *)malloc(M * sizeof(double));
-    gp_acquisition_ei(model, X_cand, M, f_best, ei_vals);
-
-    int K = n_local_starts;
-    if (K > M) K = M;
-    int *top_idx = (int *)malloc(K * sizeof(int));
-    for (int k = 0; k < K; k++) {
-        double best_val = -DBL_MAX;
-        int best_i = 0;
-        for (int i = 0; i < M; i++) {
-            int skip = 0;
-            for (int kk = 0; kk < k; kk++)
-                if (top_idx[kk] == i) { skip = 1; break; }
-            if (skip) continue;
-            if (ei_vals[i] > best_val) { best_val = ei_vals[i]; best_i = i; }
-        }
-        top_idx[k] = best_i;
-    }
-
-    double best_neg_ei = -ei_vals[top_idx[0]];
-    for (int j = 0; j < D; j++)
-        x_best_out[j] = X_cand[top_idx[0] + j * M];
-
-    double *x_start = (double *)malloc(D * sizeof(double));
-    for (int k = 0; k < K; k++) {
-        int idx = top_idx[k];
-        for (int j = 0; j < D; j++)
-            x_start[j] = X_cand[idx + j * M];
-
-        double neg_ei;
-        if (max_lbfgs_iter > 0)
-            neg_ei = acqopt_lbfgsb_single(model, x_start, f_best, lb, ub, D, max_lbfgs_iter);
-        else
-            neg_ei = acqopt_perturb_single(model, x_start, f_best, lb, ub, D, 30);
-
-        if (neg_ei < best_neg_ei) {
-            best_neg_ei = neg_ei;
-            memcpy(x_best_out, x_start, D * sizeof(double));
-        }
-    }
-
-    free(X_cand); free(ei_vals); free(top_idx); free(x_start);
-    return -best_neg_ei;
+/**
+ * Minimize LCB(x) = mu(x) - kappa*sigma(x). Same two-phase machinery as
+ * gp_optimize_ei. Returns the best (lowest) LCB value found.
+ */
+double gp_optimize_lcb(
+    gp_model_t *model,
+    const double *lb, const double *ub,
+    double kappa,
+    int n_candidates, int n_local_starts, int max_lbfgs_iter,
+    double *x_best_out
+) {
+    acq_obj_t obj = {1, 0.0, kappa};
+    return optimize_acq(model, lb, ub, &obj, 0,
+                        n_candidates, n_local_starts, max_lbfgs_iter,
+                        x_best_out);
 }

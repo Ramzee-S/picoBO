@@ -132,6 +132,9 @@ _lib.gp_update_batch.argtypes = [c_void_p, c_double_p, c_double_p, c_int]
 _lib.gp_recompute.restype = None
 _lib.gp_recompute.argtypes = [c_void_p]
 
+_lib.gp_seed_rng.restype = None
+_lib.gp_seed_rng.argtypes = [ctypes.c_uint]
+
 _lib.gp_truncate.restype = c_int
 _lib.gp_truncate.argtypes = [c_void_p, c_int]
 
@@ -144,6 +147,13 @@ _lib.gp_set_refit_strategy.argtypes = [c_void_p, c_int, c_int]
 # ── Prediction ────────────────────────────────────────────────────
 _lib.gp_predict.restype = None
 _lib.gp_predict.argtypes = [c_void_p, c_double_p, c_int, c_double_p, c_double_p]
+
+_lib.gp_predict_full_cov.restype = None
+_lib.gp_predict_full_cov.argtypes = [c_void_p, c_double_p, c_int,
+                                     c_double_p, c_double_p]
+
+_lib.gp_get_normalization.restype = c_int
+_lib.gp_get_normalization.argtypes = [c_void_p, c_double_p, c_double_p]
 
 _lib.gp_predict_mean.restype = None
 _lib.gp_predict_mean.argtypes = [c_void_p, c_double_p, c_int, c_double_p]
@@ -186,6 +196,13 @@ _lib.gp_optimize_ei.argtypes = [
     c_int, c_int, c_int, c_double_p,
 ]
 _lib.gp_optimize_ei.restype = c_double
+
+# gp_optimize_lcb
+_lib.gp_optimize_lcb.argtypes = [
+    c_void_p, c_double_p, c_double_p, c_double,
+    c_int, c_int, c_int, c_double_p,
+]
+_lib.gp_optimize_lcb.restype = c_double
 
 # gp_optimize_noise
 _lib.gp_optimize_noise.argtypes = [

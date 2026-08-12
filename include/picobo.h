@@ -63,6 +63,11 @@ void        gp_destroy(gp_model_t* model);
 /* ── Configuration ────────────────────────────────────────────── */
 
 void gp_set_normalize(gp_model_t* model, int normalize);
+/* Copy the stored per-dimension X_min / X_range (length D each; either may be
+ * NULL) and return whether X-normalization is active (0/1). Exposes the exact
+ * input scaling the model applies, e.g. for Python-side pathwise sampling. */
+int  gp_get_normalization(const gp_model_t* model,
+                          double* x_min_out, double* x_range_out);
 void gp_set_noise(gp_model_t* model, double noise_var);
 void gp_set_learn_noise(gp_model_t* model, int flag);
 double gp_get_noise_var(const gp_model_t* model);
@@ -102,8 +107,17 @@ double gp_fit_warm(gp_model_t* model,
 double gp_update(gp_model_t* model,
                  const double* x_new, double y_new);
 
+/* Block Cholesky extension: one dtrsm panel solve + one B x B factorization
+ * instead of B sequential rank-1 updates; the refit policy is applied once
+ * per batch (counters advance by B). Falls back to sequential rank-1 updates
+ * when B == 1, the model is unfitted, or the corner block is near-singular. */
 double gp_update_batch(gp_model_t* model,
                        const double* X_new, const double* y_new, int B);
+
+/* Seed the library-global RNG used by hyperparameter-optimization restarts.
+ * Call immediately before gp_fit for reproducible fits; without seeding,
+ * consecutive fits consume successive draws from the shared stream. */
+void gp_seed_rng(unsigned int seed);
 
 void gp_recompute(gp_model_t* model);
 
@@ -132,6 +146,14 @@ void gp_predict(const gp_model_t* model,
 void gp_predict_mean(const gp_model_t* model,
                      const double* X_test, int M,
                      double* mean_out);
+
+/* Joint posterior over M test points: mean (length M) and full latent
+ * covariance (M x M, column-major, no observation noise on the diagonal —
+ * consistent with gp_predict's std). Primitive for joint Thompson sampling
+ * and q-point batch acquisition. cov_out may be NULL (mean only). */
+void gp_predict_full_cov(const gp_model_t* model,
+                         const double* X_test, int M,
+                         double* mean_out, double* cov_out);
 
 /* ── Acquisition ──────────────────────────────────────────────── */
 
@@ -164,6 +186,16 @@ double gp_optimize_ei_halton(gp_model_t* model,
                              int n_candidates, int n_local_starts,
                              int max_lbfgs_iter,
                              double* x_best_out);
+
+/* Minimize LCB(x) = mu(x) - kappa*sigma(x) with the same two-phase machinery
+ * as gp_optimize_ei. Returns the best (lowest) LCB value found. Combined with
+ * mean-liar fantasy updates this gives the GP-BUCB batch strategy. */
+double gp_optimize_lcb(gp_model_t* model,
+                       const double* lb, const double* ub,
+                       double kappa,
+                       int n_candidates, int n_local_starts,
+                       int max_lbfgs_iter,
+                       double* x_best_out);
 
 /* ── Noise optimization ──────────────────────────────────────── */
 

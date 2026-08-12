@@ -254,6 +254,17 @@ gp_destroy(gp_model_t* model)
 /*                       CONFIGURATION                                 */
 /* ================================================================== */
 
+int
+gp_get_normalization(const gp_model_t* model,
+                     double* x_min_out, double* x_range_out)
+{
+    if (x_min_out)
+        memcpy(x_min_out, model->X_min, (size_t)model->D * sizeof(double));
+    if (x_range_out)
+        memcpy(x_range_out, model->X_range, (size_t)model->D * sizeof(double));
+    return model->normalize_X;
+}
+
 void
 gp_set_normalize(gp_model_t* model, int normalize)
 {
@@ -1080,6 +1091,71 @@ gp_fit_warm(gp_model_t* model,
     return model->lml;
 }
 
+/* Shared post-update refit policy: decides from the strategy and the
+ * update counters whether to re-optimize hyperparameters, and rebuilds
+ * the decomposition + LML if it does. Counters must already be advanced. */
+static void
+apply_refit_policy(gp_model_t* model)
+{
+    int do_refit = 0;
+    switch (model->refit_strategy) {
+    case GP_REFIT_FULL:
+        do_refit = 1;
+        break;
+    case GP_REFIT_WARM:
+        do_refit = 1;
+        break;
+    case GP_REFIT_NONE:
+        do_refit = 0;
+        break;
+    case GP_REFIT_PERIODIC:
+        if (model->updates_since_refit >= model->refit_interval)
+            do_refit = 1;
+        break;
+    }
+
+    if (model->incremental_updates >= model->max_incremental)
+        do_refit = 1;
+
+    if (!do_refit || model->refit_strategy == GP_REFIT_NONE)
+        return;
+
+    switch (model->refit_strategy) {
+    case GP_REFIT_FULL:
+        hyperopt_multi_restart(model, 3, 100);
+        break;
+    case GP_REFIT_WARM:
+    case GP_REFIT_PERIODIC:
+        hyperopt_multi_restart(model, 1, 50);
+        break;
+    case GP_REFIT_NONE:
+        break;
+    }
+
+    picobo_precompute_inv_ls2(model);
+    rebuild_decomposition(model);
+
+    /* Recompute LML */
+    {
+        const int N = model->N;
+        const int N_alloc = model->N_alloc;
+        double data_fit = 0.0;
+        for (int i = 0; i < N; i++)
+            data_fit += model->y[i] * model->alpha[i];
+        data_fit *= -0.5;
+
+        double log_det = 0.0;
+        for (int i = 0; i < N; i++)
+            log_det += log(model->L[i + (size_t)i * N_alloc]);
+
+        model->lml = data_fit - log_det - 0.5 * N * log(2.0 * M_PI);
+    }
+
+    model->updates_since_refit = 0;
+    model->incremental_updates = 0;
+    model->K_inv_valid = 0;
+}
+
 double
 gp_update(gp_model_t* model, const double* x_new, double y_new)
 {
@@ -1197,85 +1273,149 @@ gp_update(gp_model_t* model, const double* x_new, double y_new)
     model->incremental_updates++;
     model->updates_since_refit++;
 
-    /* ── Check refit strategy ────────────────────────────────────── */
-    int do_refit = 0;
-    switch (model->refit_strategy) {
-    case GP_REFIT_FULL:
-        do_refit = 1;
-        break;
-    case GP_REFIT_WARM:
-        do_refit = 1;
-        break;
-    case GP_REFIT_NONE:
-        do_refit = 0;
-        break;
-    case GP_REFIT_PERIODIC:
-        if (model->updates_since_refit >= model->refit_interval)
-            do_refit = 1;
-        break;
-    }
-
-    if (model->incremental_updates >= model->max_incremental)
-        do_refit = 1;
-
-    if (do_refit) {
-        switch (model->refit_strategy) {
-        case GP_REFIT_FULL:
-            hyperopt_multi_restart(model, 3, 100);
-            break;
-        case GP_REFIT_WARM:
-            hyperopt_multi_restart(model, 1, 50);
-            break;
-        case GP_REFIT_PERIODIC:
-            hyperopt_multi_restart(model, 1, 50);
-            break;
-        case GP_REFIT_NONE:
-            break;
-        }
-
-        if (do_refit && model->refit_strategy != GP_REFIT_NONE) {
-            picobo_precompute_inv_ls2(model);
-            rebuild_decomposition(model);
-
-            /* Recompute LML */
-            double data_fit = 0.0;
-            for (int i = 0; i < N_new; i++)
-                data_fit += model->y[i] * model->alpha[i];
-            data_fit *= -0.5;
-
-            double log_det = 0.0;
-            for (int i = 0; i < N_new; i++)
-                log_det += log(model->L[i + (size_t)i * N_alloc]);
-
-            double constant = -0.5 * N_new * log(2.0 * M_PI);
-            model->lml = data_fit - log_det + constant;
-
-            model->updates_since_refit = 0;
-            model->incremental_updates = 0;
-            model->K_inv_valid = 0;
-        }
-    }
+    apply_refit_policy(model);
 
     return model->lml;
 }
 
+/**
+ * Add B observations at once via a BLOCK Cholesky extension:
+ *
+ *   K = [K11 Kc; Kc' Kb]  =>  L21 = (L11^{-1} Kc)',  L22 = chol(Kb - L21 L21')
+ *
+ * One dtrsm on the N x B panel + one B x B factorization replaces B
+ * sequential dtrsv rank-1 updates; alpha is re-solved once and the refit
+ * policy is applied once for the whole batch (counters advance by B).
+ * Falls back to sequential rank-1 updates if the corner factorization
+ * fails (e.g. near-duplicate points).
+ *
+ * X_new is B x D column-major with stride B (tightly packed).
+ */
 double
 gp_update_batch(gp_model_t* model,
                 const double* X_new, const double* y_new, int B)
 {
     const int D = model->D;
-    double lml = model->lml;
 
-    for (int b = 0; b < B; b++) {
-        /* X_new is B x D column-major with stride B */
-        double x_buf[PICOBO_MAX_DIM];
-        for (int d = 0; d < D; d++)
-            x_buf[d] = X_new[b + (size_t)d * B];
+    if (B <= 0)
+        return model->lml;
 
-        lml = gp_update(model, x_buf, y_new[b]);
+    /* Sequential path: single point, or no factor to extend yet. */
+    if (B == 1 || !model->fitted || model->N == 0) {
+        double lml = model->lml;
+        for (int b = 0; b < B; b++) {
+            double x_buf[PICOBO_MAX_DIM];
+            for (int d = 0; d < D; d++)
+                x_buf[d] = X_new[b + (size_t)d * B];
+            lml = gp_update(model, x_buf, y_new[b]);
+        }
+        return lml;
     }
 
-    return lml;
+    const int N_old = model->N;
+    const int N_new = N_old + B;
+    picobo_ensure_capacity(model, N_new);
+    const int N_alloc = model->N_alloc;
+
+    /* ── Append rows (normalized if active) and centered targets ── */
+    for (int b = 0; b < B; b++) {
+        for (int d = 0; d < D; d++) {
+            double v = X_new[b + (size_t)d * B];
+            if (model->normalize_X)
+                v = (v - model->X_min[d]) / model->X_range[d];
+            model->X[N_old + b + (size_t)d * N_alloc] = v;
+        }
+        model->y[N_old + b] = y_new[b] - model->y_mean;
+    }
+
+    /* ── Cross and corner kernel blocks ──────────────────────────── */
+    double* Kc = (double*)malloc((size_t)N_old * B * sizeof(double));
+    double* Kb = (double*)malloc((size_t)B * B * sizeof(double));
+    if (!Kc || !Kb) {
+        free(Kc); free(Kb);
+        /* Fall back: rows will be rewritten by gp_update. */
+        double lml = model->lml;
+        for (int b = 0; b < B; b++) {
+            double x_buf[PICOBO_MAX_DIM];
+            for (int d = 0; d < D; d++)
+                x_buf[d] = X_new[b + (size_t)d * B];
+            lml = gp_update(model, x_buf, y_new[b]);
+        }
+        return lml;
+    }
+
+    const double* X_blk = model->X + N_old;      /* new rows, lda N_alloc */
+    kernel_cross(model, model->X, N_old, N_alloc,
+                 X_blk, B, N_alloc, Kc, N_old);
+    kernel_matrix(model, X_blk, B, N_alloc,
+                  X_blk, B, N_alloc, 1 /* symmetric */, Kb, B);
+    for (int b = 0; b < B; b++)
+        Kb[b + (size_t)b * B] += model->noise_var;
+
+    /* ── Panel solve P = L11^{-1} Kc, corner S = Kb - P'P ─────────── */
+    {
+        const double one = 1.0, neg1 = -1.0;
+        int n = N_old, m = B;
+        int lda = N_alloc, ldb = N_old;
+        dtrsm_("L", "L", "N", "N", &n, &m, &one, model->L, &lda, Kc, &ldb);
+        dsyrk_("L", "T", &m, &n, &neg1, Kc, &ldb, &one, Kb, &m);
+    }
+
+    if (cholesky_factorize_lda(Kb, B, B, 0.0) != 0) {
+        /* Near-singular corner — fall back to sequential rank-1 updates
+         * (which themselves fall back to a full recompute if needed). */
+        free(Kc); free(Kb);
+        double lml = model->lml;
+        for (int b = 0; b < B; b++) {
+            double x_buf[PICOBO_MAX_DIM];
+            for (int d = 0; d < D; d++)
+                x_buf[d] = X_new[b + (size_t)d * B];
+            lml = gp_update(model, x_buf, y_new[b]);
+        }
+        return lml;
+    }
+
+    /* ── Write L21 = P' and L22 into the factor ──────────────────── */
+    for (int b = 0; b < B; b++)
+        for (int j = 0; j < N_old; j++)
+            model->L[N_old + b + (size_t)j * N_alloc] = Kc[j + (size_t)b * N_old];
+    for (int jc = 0; jc < B; jc++)
+        for (int ir = jc; ir < B; ir++)
+            model->L[N_old + ir + (size_t)(N_old + jc) * N_alloc] =
+                Kb[ir + (size_t)jc * B];
+
+    free(Kc); free(Kb);
+
+    model->N = N_new;
+
+    /* ── alpha = K^{-1} y and LML ─────────────────────────────────── */
+    memcpy(model->alpha, model->y, (size_t)N_new * sizeof(double));
+    {
+        int n = N_new, nrhs = 1, info = 0;
+        dpotrs_("L", &n, &nrhs, model->L, &N_alloc,
+                model->alpha, &N_alloc, &info);
+    }
+    {
+        double data_fit = 0.0;
+        for (int i = 0; i < N_new; i++)
+            data_fit += model->y[i] * model->alpha[i];
+        data_fit *= -0.5;
+
+        double log_det = 0.0;
+        for (int i = 0; i < N_new; i++)
+            log_det += log(model->L[i + (size_t)i * N_alloc]);
+
+        model->lml = data_fit - log_det - 0.5 * N_new * log(2.0 * M_PI);
+    }
+
+    model->fitted = 1;
+    model->K_inv_valid = 0;
+    model->incremental_updates += B;
+    model->updates_since_refit += B;
+
+    apply_refit_policy(model);   /* once per batch, counters advanced by B */
+
+    return model->lml;
 }
 
 int
@@ -1283,8 +1423,10 @@ gp_truncate(gp_model_t* model, int n)
 {
     /* Roll the active training set back to its first `n` points. gp_update
      * appends fantasy points at rows >= N_old and leaves the original rows,
-     * y_mean and hyperparameters untouched, so simply lowering N and rebuilding
-     * the decomposition restores the exact pre-update state. */
+     * y_mean and hyperparameters untouched. Cholesky factors are nested:
+     * the leading n x n block of L is already the factor of the leading
+     * n x n block of K, so no refactorization is needed — only alpha and
+     * the LML have to be recomputed. Total cost O(n^2) (one dpotrs). */
     if (n < 0) n = 0;
     if (n >= model->N) return model->N;   /* nothing to undo */
 
@@ -1294,7 +1436,43 @@ gp_truncate(gp_model_t* model, int n)
         model->lml = 0.0;
         return 0;
     }
-    gp_recompute(model);   /* keeps current theta / y_mean; no hyperopt */
+
+    if (!model->fitted) {
+        /* No valid factor to truncate — rebuild from scratch. */
+        gp_recompute(model);
+        return model->N;
+    }
+
+    const int N_alloc = model->N_alloc;
+
+    /* alpha = K_n^{-1} y_n via the (truncated) existing factor */
+    memcpy(model->alpha, model->y, (size_t)n * sizeof(double));
+    {
+        int nn = n, nrhs = 1, info = 0;
+        dpotrs_("L", &nn, &nrhs, model->L, &N_alloc,
+                model->alpha, &N_alloc, &info);
+        if (info != 0) {
+            gp_recompute(model);   /* defensive fallback */
+            return model->N;
+        }
+    }
+
+    /* Recompute LML for the truncated set */
+    {
+        double data_fit = 0.0;
+        for (int i = 0; i < n; i++)
+            data_fit += model->y[i] * model->alpha[i];
+        data_fit *= -0.5;
+
+        double log_det = 0.0;
+        for (int i = 0; i < n; i++)
+            log_det += log(model->L[i + (size_t)i * N_alloc]);
+
+        double constant = -0.5 * n * log(2.0 * M_PI);
+        model->lml = data_fit - log_det + constant;
+    }
+
+    model->K_inv_valid = 0;
     return model->N;
 }
 

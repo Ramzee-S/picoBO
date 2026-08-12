@@ -2,9 +2,19 @@
 
 When you can evaluate the objective at several points at once (a compute cluster,
 several experiment rigs, ...), ask for a whole batch instead of one point.
-`OptimizerV2.suggest_batch` uses a Kriging-Believer strategy: it proposes a
-point, fantasizes its outcome via a cheap rank-1 update, and repeats — so the
+`OptimizerV2.suggest_batch` defaults to a Kriging-Believer strategy: it proposes
+a point, fantasizes its outcome via a cheap rank-1 update, and repeats — so the
 batch is *diverse* rather than q copies of the same point.
+
+Other strategies via `suggest_batch(..., strategy=...)`:
+  "bucb"     GP-BUCB: greedy LCB with hallucinated (variance-only) updates
+  "ts"       marginal Thompson sampling (cheapest, per-point posterior)
+  "ts_joint" joint Thompson sampling (full covariance over the candidate set)
+  "ts_rff"   pathwise Thompson sampling (RFF sample paths, minimized
+             continuously — also the natural basis for async BO)
+  "lp"       local penalization (one EI sweep + distance penalty)
+Feed results back with `tell_batch(X, y)` (one refit decision per batch), and
+use `suggest(pending=X_in_flight)` for asynchronous workers.
 
 (To instead run many *independent* optimizations — for benchmarking, algorithm
 selection, or hyperparameter sweeps — just loop over `minimize` / `Optimizer`.
@@ -47,8 +57,7 @@ best = best_init
 for _ in range(rounds):
     batch = opt.suggest_batch(batch_size, f_best=best)   # q diverse candidates
     ys = [hartmann6(x) for x in batch]                    # evaluate the batch (in parallel in practice)
-    for x, y_val in zip(batch, ys):
-        opt.tell_one(x, y_val)
+    opt.tell_batch(np.asarray(batch), np.asarray(ys))     # one refit decision per batch
     best = min(best, min(ys))
 
 print(f"batch size = {batch_size}, {rounds} rounds "

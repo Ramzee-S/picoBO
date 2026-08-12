@@ -100,6 +100,12 @@ def _kumaraswamy_cdf_single(x, a, b):
     return 1.0 - (1.0 - x ** a) ** b
 
 
+def _kumaraswamy_inverse(y, a, b):
+    """Inverse Kumaraswamy CDF: F^{-1}(y) = (1 - (1-y)^{1/b})^{1/a}."""
+    y = np.clip(y, 1e-12, 1.0 - 1e-12)
+    return (1.0 - (1.0 - y) ** (1.0 / b)) ** (1.0 / a)
+
+
 def _fit_kumaraswamy_params(X):
     """Estimate Kumaraswamy (a, b) per dimension from data distribution.
 
@@ -300,6 +306,11 @@ class Optimizer:
         If True, automatically select between copula and standardize based
         on the target distribution (skewness/kurtosis). Re-evaluated at
         each refit. Overrides y_standardize, copula_transform, power_transform.
+    seed : int or None
+        Seed salt for stochastic sampling (the Thompson-sampling acquisition
+        and ``suggest_batch(strategy="ts_rff")``). Per-call seeds derive from
+        this salt plus a hash of the observed targets: a run reproduces
+        exactly, while repetitions with different initial data decorrelate.
     """
 
     def __init__(self, n_dim, kernel="matern52", noise=1e-4,
@@ -320,12 +331,19 @@ class Optimizer:
                  penalization_radius=None,
                  adaptive_candidates=False,
                  copula_transform=False,
-                 adaptive_y=False):
+                 adaptive_y=False,
+                 seed=None):
         self._gp = GP(n_dim, kernel=kernel, noise=noise,
                           ard_mode=ard_mode,
                           learn_noise=optimize_noise)
         self._n_dim = n_dim
+        self._kernel = kernel
         self._n_restarts = n_restarts
+        # Seed salt for stochastic acquisition/batch sampling; per-call seeds
+        # are derived from this plus a hash of the observed targets (see
+        # optimizer_v2.derive_seed), so runs reproduce while independent
+        # repetitions with different initial data decorrelate.
+        self._seed = seed
         self._strategy = refit_strategy
         self._refit_interval = refit_interval
         self._updates = 0
@@ -666,6 +684,64 @@ class Optimizer:
             y_t = self._transform_y_single(y_new)
             self._gp.update(x_warped, y_t)
 
+    def tell_batch(self, X_new, y_new):
+        """Add a batch of observations with ONE refit decision for the batch.
+
+        Batch counterpart of :meth:`tell_one`: warping parameters and the
+        target transform are updated once (at refits), all points enter via
+        rank-1 Cholesky updates in C otherwise, and at most one (warm) refit
+        runs per batch. Mirrors :meth:`tell_one`'s per-strategy semantics
+        with the update counter advanced by the batch size.
+        """
+        X_new = np.atleast_2d(np.asarray(X_new, dtype=np.float64))
+        y_new = np.asarray(y_new, dtype=np.float64).ravel()
+        q = len(y_new)
+        if q == 0:
+            return
+        if self._X is None:
+            self.tell(X_new, y_new)
+            return
+
+        self._X = np.vstack([self._X, X_new])
+        self._y = np.append(self._y, y_new)
+        prev = self._updates
+        self._updates += q
+
+        def _refit_full():
+            self._update_warp_params()
+            X_fit = self._warp_X(self._X)
+            y_fit = self._transform_y(self._y)
+            self._gp.fit(X_fit, y_fit, n_restarts=self._n_restarts)
+            if self._theta_ensemble:
+                self._compute_theta_samples()
+
+        def _refit_warm():
+            self._update_warp_params()
+            X_fit = self._warp_X(self._X)
+            y_fit = self._transform_y(self._y)
+            self._gp.fit_warm(X_fit, y_fit)
+            if self._theta_ensemble:
+                self._compute_theta_samples()
+
+        def _incremental():
+            X_w = self._warp_X(X_new)
+            y_t = np.array([self._transform_y_single(v) for v in y_new])
+            self._gp.update_batch(X_w, y_t)
+
+        if self._strategy == "full":
+            _refit_full()
+        elif self._strategy == "warm":
+            _refit_warm()
+        elif self._strategy == "periodic":
+            crossed = (self._updates // self._refit_interval) \
+                    > (prev // self._refit_interval)
+            if crossed:
+                _refit_warm()
+            else:
+                _incremental()
+        else:  # none
+            _incremental()
+
     def refit(self, n_restarts=None):
         """Force a full refit."""
         if self._X is not None:
@@ -796,7 +872,7 @@ class Optimizer:
 
         return penalty
 
-    def suggest(self, f_best=None, bounds=None):
+    def suggest(self, f_best=None, bounds=None, pending=None):
         """Suggest next point using acquisition strategy.
 
         Parameters
@@ -805,12 +881,28 @@ class Optimizer:
             Current best observed value (in original space). Auto-detected if None.
         bounds : array-like, shape (d, 2), or None
             Search bounds. Defaults to [0,1]^d.
+        pending : array-like (P, d) or None
+            Asynchronous BO: points dispatched but not yet evaluated. They are
+            fantasized with the mean liar (variance-only GP-BUCB
+            hallucination) and rolled back before returning.
 
         Returns
         -------
         x_next : ndarray, shape (d,)
             Suggested point in original (unwarped) space.
         """
+        if pending is not None and len(pending) > 0:
+            pending = np.atleast_2d(np.asarray(pending, dtype=np.float64))
+            n_before = self._gp.n_train
+            try:
+                for x_p in pending:
+                    x_w = self._warp_x_single(x_p)
+                    mu, _ = self._gp.predict(x_w.reshape(1, -1))
+                    self._gp.update(x_w, mu[0])
+                return self.suggest(f_best=f_best, bounds=bounds)
+            finally:
+                self._gp.truncate(n_before)
+
         if f_best is None and self._y is not None:
             f_best = float(np.min(self._y))
 
@@ -862,7 +954,10 @@ class Optimizer:
         # ── Thompson Sampling ────────────────────────────────────
         if acq == "ts":
             mu, std = self._gp.predict(X_cand_warped)
-            rng = np.random.default_rng(self._acq_step * 31 + 7)
+            from .optimizer_v2 import derive_seed
+            rng = np.random.default_rng(
+                derive_seed(None, self._seed, self._y,
+                            extra=self._acq_step * 31 + 7))
             # Sample from posterior: y_sample ~ N(mu, std^2)
             y_samples = mu + std * rng.standard_normal(len(mu))
             idx = np.argmin(y_samples)  # minimization
@@ -907,6 +1002,100 @@ class Optimizer:
 
         idx = np.argmax(scores)
         return X_cand_orig[idx].copy()
+
+    # ── Batch suggestions ─────────────────────────────────────────
+
+    def suggest_batch(self, batch_size, f_best=None, bounds=None,
+                      strategy="kb", liar="kb", batch_kappa=1.0, seed=None):
+        """Suggest a batch of points for parallel evaluation.
+
+        Two strategies (for the full menu — bucb / ts_joint / qei / lp —
+        use :class:`OptimizerV2`, which skips the input/target transforms
+        this class layers on top):
+
+        ``"kb"`` (default)
+            Greedy fantasy loop around this optimizer's own :meth:`suggest`
+            (so it honors the configured acquisition strategy, transforms,
+            warping and penalization; with a portfolio strategy successive
+            batch points rotate through the portfolio). After each pick the
+            fantasy value chosen by ``liar`` ("kb" = posterior mean, "cl" =
+            worst observed, "pessimistic" = mean + batch_kappa*std) enters
+            via a rank-1 update and everything is rolled back at the end.
+            ``f_best`` stays at the observed best during the loop: fantasy
+            values live in the transformed target space, which may lack an
+            inverse (copula), so they are not folded back.
+
+        ``"ts_rff"``
+            Pathwise Thompson sampling (coherent RFF posterior sample paths,
+            each minimized continuously). With input warping active, the
+            paths are optimized in warped space and results are mapped back
+            through the inverse Kumaraswamy CDF (unit-cube bounds assumed).
+        """
+        d = self._n_dim
+        if bounds is None:
+            bounds = np.column_stack([np.zeros(d), np.ones(d)])
+        else:
+            bounds = np.asarray(bounds, dtype=np.float64)
+        if f_best is None and self._y is not None:
+            f_best = float(np.min(self._y))
+
+        diag = float(np.linalg.norm(bounds[:, 1] - bounds[:, 0])) or 1.0
+        dup_tol = 1e-6 * diag
+
+        if strategy == "ts_rff":
+            from .pathwise import PathwiseSampler
+            from .optimizer_v2 import derive_seed, space_filling_point
+            s = derive_seed(seed, self._seed, self._y, extra=self.n_train)
+            rng = np.random.default_rng(s)
+            X_train_w = self._warp_X(self._X)
+            sampler = PathwiseSampler(self._gp, X_train_w, self._kernel,
+                                      rng=rng)
+            sampler.draw(batch_size)
+            X_best = sampler.minimize_paths(bounds[:, 0], bounds[:, 1],
+                                            n_candidates=512, sobol_seed=s)
+            batch = []
+            for i, x in enumerate(X_best):
+                if self._input_warping:
+                    x = np.array([_kumaraswamy_inverse(x[j],
+                                                       *self._warp_params[j])
+                                  for j in range(d)])
+                if batch and min(float(np.linalg.norm(x - b))
+                                 for b in batch) < dup_tol:
+                    x = space_filling_point(d, bounds, batch, seed=i + 1)
+                batch.append(np.asarray(x, dtype=np.float64).copy())
+            return batch
+
+        if strategy != "kb":
+            raise ValueError(f"unknown batch strategy: {strategy!r} "
+                             "(Optimizer supports 'kb' and 'ts_rff'; "
+                             "see OptimizerV2 for the full menu)")
+
+        from .optimizer_v2 import space_filling_point
+        worst_t = (self._transform_y_single(float(np.max(self._y)))
+                   if (liar == "cl" and self._y is not None) else 0.0)
+
+        batch = []
+        n_before = self._gp.n_train
+        try:
+            for i in range(batch_size):
+                x_next = self.suggest(f_best=f_best, bounds=bounds)
+                if batch and min(float(np.linalg.norm(x_next - b))
+                                 for b in batch) < dup_tol:
+                    x_next = space_filling_point(d, bounds, batch, seed=i + 1)
+                batch.append(x_next.copy())
+
+                x_w = self._warp_x_single(x_next)
+                mu, sd = self._gp.predict(x_w.reshape(1, -1))
+                if liar == "cl":
+                    y_f = worst_t
+                elif liar == "pessimistic":
+                    y_f = mu[0] + batch_kappa * sd[0]
+                else:  # "kb": mean liar, variance-only hallucination
+                    y_f = mu[0]
+                self._gp.update(x_w, y_f)
+        finally:
+            self._gp.truncate(n_before)
+        return batch
 
     # ── Raw acquisition (for external use) ──────────────────────
 

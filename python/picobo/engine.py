@@ -23,6 +23,22 @@ def _ptr_int(arr):
     return arr.ctypes.data_as(c_int_p)
 
 
+def seed_rng(seed):
+    """Seed picoBO's library-global RNG (hyperopt restart draws).
+
+    Call immediately before ``GP.fit`` / ``Optimizer.tell`` for reproducible
+    fits. Without seeding, consecutive fits consume successive draws from the
+    shared stream, so two fits on identical data may settle on slightly
+    different (equally valid) hyperparameters.
+
+    Note the stream is global to the loaded library: seeding affects all GP
+    instances in the process, and reproducibility additionally requires the
+    same sequence of fit calls.
+    """
+    import ctypes as _ct
+    _c.gp_seed_rng(_ct.c_uint(int(seed) & 0xFFFFFFFF))
+
+
 class GP:
     """High-performance Gaussian Process backed by C/LAPACK.
 
@@ -50,6 +66,7 @@ class GP:
         if not self._ptr:
             raise MemoryError("Failed to create GP model")
         self._n_dim = n_dim
+        self._learn_noise = bool(learn_noise)
         _c.gp_set_noise(self._ptr, c_double(noise))
         if ard_mode != "full":
             _c.gp_set_ard_mode(self._ptr, c_int(ARD_MODES[ard_mode]))
@@ -78,10 +95,19 @@ class GP:
         on σn² prevents noise from drifting on noiseless data.
         """
         _c.gp_set_learn_noise(self._ptr, c_int(1 if flag else 0))
+        self._learn_noise = bool(flag)
 
     @property
     def noise_var(self):
         return _c.gp_get_noise_var(self._ptr)
+
+    @property
+    def signal_var(self):
+        """Kernel signal variance exp(theta[sv]). With learn_noise the last
+        theta entry is log-noise, so the signal entry sits one before it."""
+        theta = self.get_theta()
+        sv_idx = len(theta) - 1 - (1 if self._learn_noise else 0)
+        return float(np.exp(theta[sv_idx]))
 
     def set_use_cg(self, use_cg=True):
         """Enable hybrid CG solver for large-N hyperopt (N>=300).
@@ -290,6 +316,33 @@ class GP:
         _c.gp_predict_mean(self._ptr, _ptr(X_test), c_int(M), _ptr(mean))
         return mean
 
+    def predict_full_cov(self, X_test):
+        """Joint posterior mean and full latent covariance at test points.
+
+        Returns ``(mean, cov)`` with shapes ``(M,)`` and ``(M, M)``. The
+        covariance carries no observation noise on its diagonal, consistent
+        with :meth:`predict`'s std. Intended for modest M (batch sizes /
+        candidate sets) — cost is O(N^2 M + N M^2).
+        """
+        X_test = np.asfortranarray(X_test, dtype=np.float64)
+        M = X_test.shape[0]
+        mean = np.empty(M, dtype=np.float64)
+        cov = np.empty((M, M), dtype=np.float64, order="F")
+        _c.gp_predict_full_cov(self._ptr, _ptr(X_test), c_int(M),
+                               _ptr(mean), _ptr(cov))
+        return mean, cov
+
+    def get_normalization(self):
+        """Input-scaling state: ``(active, x_min, x_range)``.
+
+        When ``active`` is False the model works on raw inputs and
+        ``x_min``/``x_range`` are meaningless.
+        """
+        x_min = np.empty(self._n_dim, dtype=np.float64)
+        x_range = np.empty(self._n_dim, dtype=np.float64)
+        active = _c.gp_get_normalization(self._ptr, _ptr(x_min), _ptr(x_range))
+        return bool(active), x_min, x_range
+
     # ── Acquisition ───────────────────────────────────────────
 
     def acquisition_ei(self, X_cand, f_best):
@@ -311,6 +364,33 @@ class GP:
         ei = _c.gp_ei_value_grad(self._ptr, _ptr(x), c_double(float(f_best)),
                                  _ptr(grad))
         return ei, grad
+
+    def optimize_ei(self, lb, ub, f_best, n_candidates=2048,
+                    n_local_starts=5, max_lbfgs_iter=20):
+        """Maximize EI in C (Sobol screening + multi-start L-BFGS-B).
+
+        Returns ``(x_best, ei_best)``.
+        """
+        lb = np.ascontiguousarray(lb, dtype=np.float64)
+        ub = np.ascontiguousarray(ub, dtype=np.float64)
+        x_best = np.empty(self._n_dim, dtype=np.float64)
+        val = _c.gp_optimize_ei(self._ptr, _ptr(lb), _ptr(ub),
+                                c_double(float(f_best)),
+                                c_int(n_candidates), c_int(n_local_starts),
+                                c_int(max_lbfgs_iter), _ptr(x_best))
+        return x_best, val
+
+    def optimize_lcb(self, lb, ub, kappa=2.0, n_candidates=2048,
+                     n_local_starts=5, max_lbfgs_iter=20):
+        """Minimize LCB(x) = mu - kappa*sigma in C. Returns ``(x_best, lcb_best)``."""
+        lb = np.ascontiguousarray(lb, dtype=np.float64)
+        ub = np.ascontiguousarray(ub, dtype=np.float64)
+        x_best = np.empty(self._n_dim, dtype=np.float64)
+        val = _c.gp_optimize_lcb(self._ptr, _ptr(lb), _ptr(ub),
+                                 c_double(float(kappa)),
+                                 c_int(n_candidates), c_int(n_local_starts),
+                                 c_int(max_lbfgs_iter), _ptr(x_best))
+        return x_best, val
 
     def acquisition_lcb(self, X_cand, kappa=2.0):
         X_cand = np.asfortranarray(X_cand, dtype=np.float64)

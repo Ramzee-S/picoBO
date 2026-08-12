@@ -10,6 +10,8 @@ the default Optimizer; retained for the wall-clock study baseline.
    a diverse batch rather than q identical points.
 All hot paths run entirely in C — zero Python callbacks.
 """
+import zlib
+
 import numpy as np
 
 from .engine import GP
@@ -20,6 +22,48 @@ try:
     _HAS_C_EXT = True
 except (ImportError, OSError):
     _HAS_C_EXT = False
+
+
+def derive_seed(explicit, salt, y, extra=0):
+    """Per-call seed for stochastic batch strategies.
+
+    An explicit seed always wins. Otherwise the seed is derived from the
+    optimizer's constructor-level seed salt and a hash of the observed
+    targets: any single run reproduces exactly (the seed is a pure function
+    of the optimizer state), but independent repetitions of a study — which
+    start from different initial designs — get different candidate pools and
+    posterior draws. Deriving from the training-set SIZE alone (the old
+    default) made all repetitions with the same evaluation schedule share
+    identical pools, so pool-based strategies (ts/ts_joint/qei/lp) could
+    collapse onto identical picks across repetitions.
+    """
+    if explicit is not None:
+        return int(explicit) & 0xFFFFFFFF
+    h = zlib.crc32(y.tobytes()) if y is not None else 0
+    s = 0 if salt is None else int(salt)
+    return (h ^ s ^ ((int(extra) * 0x9E3779B9) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
+def space_filling_point(n_dim, bounds, existing, seed):
+    """Pick a Sobol candidate maximizing min-distance to `existing` points.
+
+    Guardrail fallback shared by the batch strategies: used when an
+    acquisition optimizer returns a point duplicating one already selected.
+    """
+    lb = np.asarray(bounds[:, 0], dtype=np.float64)
+    ub = np.asarray(bounds[:, 1], dtype=np.float64)
+    try:
+        from scipy.stats.qmc import Sobol
+        U = Sobol(n_dim, scramble=True, seed=seed).random(256)
+    except ImportError:
+        rng = np.random.default_rng(seed)
+        U = rng.random((256, n_dim))
+    cand = lb + U * (ub - lb)
+    if not existing:
+        return cand[0].copy()
+    E = np.asarray(existing)
+    dmin = np.sqrt(((cand[:, None, :] - E[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
+    return cand[int(np.argmax(dmin))].copy()
 
 
 class OptimizerV2:
@@ -69,6 +113,14 @@ class OptimizerV2:
         try ``"pessimistic"`` when batch diversity matters.
     batch_kappa : float
         Pessimism coefficient for ``batch_liar="pessimistic"`` (default 1.0).
+    seed : int or None
+        Seed salt for the stochastic batch strategies (ts / ts_joint /
+        ts_rff / lp / qei). Per-call seeds are derived from this salt plus a
+        hash of the observed targets, so a run reproduces exactly given the
+        same data and salt, while independent repetitions (different initial
+        designs) automatically get different candidate pools and posterior
+        draws. ``None`` (default) derives purely from the data. A per-call
+        ``seed=`` passed to :meth:`suggest_batch` overrides both.
     """
 
     def __init__(self, n_dim, kernel="matern52", noise=1e-4,
@@ -78,13 +130,14 @@ class OptimizerV2:
                  max_local_iters=20,
                  optimize_noise=True, noise_reopt_interval=10,
                  y_standardize=True,
-                 batch_liar="kb", batch_kappa=1.0):
+                 batch_liar="kb", batch_kappa=1.0, seed=None):
         # When optimize_noise=True, use joint L-BFGS noise learning
         # instead of the legacy alternating grid search.
         self._gp = GP(n_dim, kernel=kernel, noise=noise,
                           ard_mode=ard_mode,
                           learn_noise=optimize_noise)
         self._n_dim = n_dim
+        self._kernel = kernel
         self._n_restarts = n_restarts
         self._strategy = refit_strategy
         self._refit_interval = refit_interval
@@ -114,6 +167,9 @@ class OptimizerV2:
         #   "cl"          : fantasy = worst observed value (constant-liar)
         self._batch_liar = batch_liar
         self._batch_kappa = batch_kappa
+        # Constructor-level seed salt for the stochastic batch strategies
+        # (see derive_seed): None = derive purely from the observed data.
+        self._seed = seed
 
         # Tighten bounds to [-3, 3] (GPFastR-style, prevents extreme hyperparams)
         n_theta = self._gp.n_theta
@@ -199,6 +255,51 @@ class OptimizerV2:
         # With learn_noise=True, noise is re-optimized jointly during
         # fit_warm/fit calls — no separate grid search needed.
 
+    def tell_batch(self, X_new, y_new):
+        """Add a batch of observations with ONE refit decision for the batch.
+
+        This is the intended way to feed back the results of a parallel batch
+        (``suggest_batch``): the target transform is applied once, all points
+        enter via rank-1 Cholesky updates in C (O(q N^2) total), and at most
+        one warm refit runs — instead of the per-point transform + refit
+        bookkeeping that q separate :meth:`tell_one` calls would do.
+
+        Refit semantics match :meth:`tell_one`: 'full'/'warm' refit once per
+        call; 'periodic' refits when the cumulative update count crosses a
+        multiple of ``refit_interval``; 'none' never refits.
+        """
+        X_new = np.atleast_2d(np.asarray(X_new, dtype=np.float64))
+        y_new = np.asarray(y_new, dtype=np.float64).ravel()
+        q = len(y_new)
+        if q == 0:
+            return
+        if self._X is None:
+            self.tell(X_new, y_new)
+            return
+
+        self._X = np.vstack([self._X, X_new])
+        self._y = np.append(self._y, y_new)
+        prev = self._updates
+        self._updates += q
+        self._noise_reopt_counter += q
+
+        if self._strategy == "full":
+            self._gp.fit(self._X, self._transform_y(self._y),
+                         n_restarts=self._n_restarts)
+        elif self._strategy == "warm":
+            self._gp.fit_warm(self._X, self._transform_y(self._y))
+        elif self._strategy == "periodic":
+            crossed = (self._updates // self._refit_interval) \
+                    > (prev // self._refit_interval)
+            if crossed:
+                self._gp.fit_warm(self._X, self._transform_y(self._y))
+            else:
+                y_t = np.array([self._transform_y_single(v) for v in y_new])
+                self._gp.update_batch(X_new, y_t)
+        else:  # none
+            y_t = np.array([self._transform_y_single(v) for v in y_new])
+            self._gp.update_batch(X_new, y_t)
+
     def refit(self, n_restarts=None):
         """Force a full refit."""
         if self._X is not None:
@@ -237,8 +338,8 @@ class OptimizerV2:
 
     # ── C-level acquisition optimization ────────────────────────
 
-    def suggest(self, f_best=None, acq="ei", bounds=None):
-        """Suggest next point using C-level Halton screening + L-BFGS refinement.
+    def suggest(self, f_best=None, acq="ei", bounds=None, pending=None):
+        """Suggest next point using C-level Sobol screening + L-BFGS refinement.
 
         Calls gp_optimize_ei() in C — the entire optimization loop
         (candidate generation, screening, multi-start L-BFGS) runs in C
@@ -252,6 +353,12 @@ class OptimizerV2:
             Acquisition function (currently 'ei' uses C optimizer).
         bounds : array-like, shape (d, 2), or None
             Search bounds. Defaults to [0,1]^d.
+        pending : array-like (P, d) or None
+            Asynchronous BO: points already dispatched to workers but not yet
+            evaluated. They are fantasized with the mean liar (posterior mean,
+            which leaves the mean function unchanged and only shrinks the
+            posterior variance — the GP-BUCB hallucination), the acquisition
+            is optimized, and the fantasies are rolled back before returning.
 
         Returns
         -------
@@ -262,7 +369,19 @@ class OptimizerV2:
             f_best = float(np.min(self._y))
         # Standardize f_best into the GP's internal target space.
         f_best_t = self._transform_y_single(f_best) if f_best is not None else 0.0
-        return self._optimize_ei(f_best_t, acq=acq, bounds=bounds)
+
+        if pending is None or len(pending) == 0:
+            return self._optimize_ei(f_best_t, acq=acq, bounds=bounds)
+
+        pending = np.atleast_2d(np.asarray(pending, dtype=np.float64))
+        n_before = self._gp.n_train
+        try:
+            mu, _ = self._gp.predict(pending)
+            for x_p, m in zip(pending, mu):
+                self._gp.update(x_p, m)          # mean liar (variance-only)
+            return self._optimize_ei(f_best_t, acq=acq, bounds=bounds)
+        finally:
+            self._gp.truncate(n_before)
 
     def _optimize_ei(self, f_best_t, acq="ei", bounds=None):
         """Optimize EI for an *already standardized* f_best. Returns x_best."""
@@ -296,27 +415,7 @@ class OptimizerV2:
         return x_best
 
     def _space_filling_point(self, bounds, existing, seed):
-        """Pick a Sobol candidate maximizing min-distance to `existing` points.
-
-        Used as a guardrail fallback when the acquisition optimizer returns a
-        point that duplicates one already in the batch.
-        """
-        d = self._n_dim
-        lb = np.asarray(bounds[:, 0], dtype=np.float64)
-        ub = np.asarray(bounds[:, 1], dtype=np.float64)
-        try:
-            from scipy.stats.qmc import Sobol
-            U = Sobol(d, scramble=True, seed=seed).random(256)
-        except ImportError:
-            rng = np.random.default_rng(seed)
-            U = rng.random((256, d))
-        cand = lb + U * (ub - lb)
-        if not existing:
-            return cand[0].copy()
-        E = np.asarray(existing)
-        # min L2 distance from each candidate to the existing selections
-        dmin = np.sqrt(((cand[:, None, :] - E[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
-        return cand[int(np.argmax(dmin))].copy()
+        return space_filling_point(self._n_dim, bounds, existing, seed)
 
     # ── Batch BO: Thompson sampling ──────────────────────────────
 
@@ -328,9 +427,10 @@ class OptimizerV2:
         standardized target space (the target transform is monotone, so the
         minimizer is unchanged).
 
-        Deterministic given the GP state: when ``seed`` is None it is derived
-        from the current training size, so a call reproduces exactly while still
-        varying naturally across BO iterations (the training set grows). Pass an
+        Deterministic given the optimizer state: when ``seed`` is None it is
+        derived from the constructor seed salt and a hash of the observed
+        targets, so a call reproduces exactly, varies across BO iterations
+        (the data grows), and decorrelates across study repetitions. Pass an
         explicit ``seed`` to override.
         """
         d = self._n_dim
@@ -340,7 +440,7 @@ class OptimizerV2:
             bounds = np.asarray(bounds, dtype=np.float64)
         lb, ub = bounds[:, 0], bounds[:, 1]
 
-        s = int(seed) if seed is not None else int(self.n_train)
+        s = self._derive_seed(seed)
 
         # Candidate pool (cap for speed; TS quality is not sensitive to a huge M).
         M = min(self._n_sobol_candidates, 1024)
@@ -366,10 +466,296 @@ class OptimizerV2:
                     break
         return batch
 
+    def _derive_seed(self, seed):
+        """Resolve the per-call seed for a stochastic batch strategy.
+
+        Explicit ``seed`` wins; otherwise derived from the constructor seed
+        salt and a hash of the observed targets (see :func:`derive_seed`) —
+        reproducible given the optimizer state, yet different across study
+        repetitions that start from different initial designs.
+        """
+        return derive_seed(seed, self._seed, self._y, extra=self.n_train)
+
+    def _candidate_pool(self, bounds, n, seed):
+        """Sobol candidates in [lb, ub]; returns (X_cand, U) with U in [0,1]^d."""
+        d = self._n_dim
+        lb, ub = bounds[:, 0], bounds[:, 1]
+        try:
+            from scipy.stats.qmc import Sobol
+            U = Sobol(d, scramble=True, seed=seed).random(int(n))
+        except ImportError:
+            U = np.random.default_rng(seed).random((int(n), d))
+        return lb + U * (ub - lb), U
+
+    # ── Batch BO: GP-BUCB (hallucinated LCB) ─────────────────────
+
+    def _suggest_batch_bucb(self, batch_size, bounds, kappa):
+        """GP-BUCB (Desautels et al. 2014): greedy LCB with hallucinated
+        observations.
+
+        Each pick minimizes LCB = mu - kappa*sigma (C-level optimizer), then a
+        fantasy observation equal to the posterior MEAN is injected via a
+        rank-1 update. The mean liar leaves the posterior mean function
+        unchanged and only shrinks the variance — exactly the GP-BUCB
+        hallucination — so subsequent picks are repelled by the reduced
+        uncertainty, not by invented objective values. Rolled back at the end.
+
+        ``kappa=None`` uses the GP-UCB-style growing schedule
+        kappa_t = sqrt(2 log(t^2 pi^2 / (6 delta))), delta=0.1, t=n_train.
+        """
+        if kappa is None:
+            t = max(int(self.n_train), 1)
+            kappa = float(np.sqrt(2.0 * np.log(
+                t * t * np.pi * np.pi / (6.0 * 0.1))))
+        lb = np.ascontiguousarray(bounds[:, 0], dtype=np.float64)
+        ub = np.ascontiguousarray(bounds[:, 1], dtype=np.float64)
+        diag = float(np.linalg.norm(ub - lb)) or 1.0
+        dup_tol = 1e-6 * diag
+
+        batch = []
+        n_before = self._gp.n_train
+        try:
+            for i in range(batch_size):
+                x_next, _ = self._gp.optimize_lcb(
+                    lb, ub, kappa=kappa,
+                    n_candidates=self._n_sobol_candidates,
+                    n_local_starts=self._n_local_starts,
+                    max_lbfgs_iter=self._max_local_iters)
+                if batch and min(float(np.linalg.norm(x_next - b))
+                                 for b in batch) < dup_tol:
+                    x_next = self._space_filling_point(bounds, batch, seed=i + 1)
+                batch.append(x_next.copy())
+                mu, _ = self._gp.predict(x_next.reshape(1, -1))
+                self._gp.update(x_next, mu[0])   # mean liar: variance-only
+        finally:
+            self._gp.truncate(n_before)
+        return batch
+
+    # ── Batch BO: joint Thompson sampling (discrete candidate set) ──
+
+    def _suggest_batch_ts_joint(self, batch_size, bounds, seed=None):
+        """Joint TS: coherent draws from the JOINT posterior over a Sobol
+        candidate set (uses the full covariance from C).
+
+        Unlike the marginal 'ts' strategy the draws respect correlations
+        between candidates, so nearby candidates move together and the
+        batch diversity comes from genuine posterior structure. Cost is one
+        O(N^2 M + N M^2) covariance + one O(M^3) Cholesky, M capped at 512.
+        """
+        s = self._derive_seed(seed)
+        M = min(self._n_sobol_candidates, 512)
+        X_cand, _ = self._candidate_pool(bounds, M, s)
+
+        # Drop candidates that (nearly) coincide with training points:
+        # re-picking an evaluated location wastes budget AND the resulting
+        # near-duplicate rows ill-condition later refits (slow jitter retries).
+        if self._X is not None and len(self._X) > 0:
+            diag = float(np.linalg.norm(bounds[:, 1] - bounds[:, 0])) or 1.0
+            d2 = ((X_cand[:, None, :] - self._X[None, :, :]) ** 2).sum(axis=2)
+            keep = np.sqrt(d2.min(axis=1)) > 1e-3 * diag
+            if keep.sum() >= max(batch_size, 8):
+                X_cand = X_cand[keep]
+                M = len(X_cand)
+
+        mean, cov = self._gp.predict_full_cov(X_cand)
+        # Adaptive jitter: the candidate covariance is often near-singular.
+        scale = max(float(np.mean(np.diag(cov))), 1e-12)
+        L_c = None
+        for jit_mult in (1e-9, 1e-7, 1e-5, 1e-3):
+            try:
+                L_c = np.linalg.cholesky(cov + jit_mult * scale * np.eye(M))
+                break
+            except np.linalg.LinAlgError:
+                continue
+        rng = np.random.default_rng(s)
+        if L_c is None:   # degenerate posterior — marginal fallback
+            sd = np.sqrt(np.maximum(np.diag(cov), 0.0))
+            samples = mean[:, None] + sd[:, None] \
+                * rng.standard_normal((M, batch_size))
+        else:
+            samples = mean[:, None] + L_c @ rng.standard_normal((M, batch_size))
+
+        batch, chosen = [], set()
+        for j in range(batch_size):
+            for idx in np.argsort(samples[:, j]):
+                if int(idx) not in chosen:
+                    chosen.add(int(idx))
+                    batch.append(X_cand[idx].copy())
+                    break
+        return batch
+
+    # ── Batch BO: pathwise Thompson sampling (RFF) ────────────────
+
+    def _suggest_batch_ts_rff(self, batch_size, bounds, seed=None,
+                              n_features=256, refine_iters=15):
+        """Pathwise TS (Wilson et al. 2020): draw coherent posterior FUNCTION
+        samples via random Fourier features + pathwise conditioning, then
+        minimize each path continuously (screening + coordinate refinement).
+
+        Naturally diverse and asynchronous-friendly; no fantasy/rollback.
+        One N x N solve per batch; path evaluations are O(F + N) each.
+        """
+        from .pathwise import PathwiseSampler
+        s = self._derive_seed(seed)
+        rng = np.random.default_rng(s)
+
+        sampler = PathwiseSampler(self._gp, self._X, self._kernel,
+                                  n_features=n_features, rng=rng)
+        sampler.draw(batch_size)
+        X_best = sampler.minimize_paths(
+            bounds[:, 0], bounds[:, 1],
+            n_candidates=min(self._n_sobol_candidates, 512),
+            refine_iters=refine_iters, sobol_seed=s)
+
+        diag = float(np.linalg.norm(bounds[:, 1] - bounds[:, 0])) or 1.0
+        dup_tol = 1e-6 * diag
+        batch = []
+        for i, x in enumerate(X_best):
+            if batch and min(float(np.linalg.norm(x - b)) for b in batch) < dup_tol:
+                x = self._space_filling_point(bounds, batch, seed=i + 1)
+            batch.append(np.asarray(x, dtype=np.float64).copy())
+        return batch
+
+    # ── Batch BO: local penalization ──────────────────────────────
+
+    def _suggest_batch_lp(self, batch_size, f_best_t, bounds, seed=None,
+                          lp_radius=None):
+        """Local penalization (González et al. 2016): greedy argmax of EI
+        times the soft Lipschitz exclusion penalty
+
+            phi_j(x) = 0.5 * erfc( (mu_j - m - L*||x - x_j||) / (sqrt(2) s_j) )
+
+        i.e. the probability that the minimizer can lie at distance ||x-x_j||
+        from batch point x_j, given f(x_j) ~ N(mu_j, s_j^2), current best m,
+        and a Lipschitz estimate L (max finite-difference slope of the
+        posterior mean over the candidate pool). Promising picks (mu_j ~ m)
+        get small exclusion balls; poor picks get big ones.
+
+        One C-level batch EI evaluation + one predict over the Sobol pool;
+        each pick then costs O(M) — the cheapest diversity mechanism here.
+        Pass ``lp_radius`` to bypass the Lipschitz penalty and use a plain
+        Gaussian repulsion of that radius (unit-cube units) instead; that
+        fallback is also used when scipy is unavailable.
+        """
+        s = self._derive_seed(seed)
+        M = self._n_sobol_candidates
+        X_cand, U = self._candidate_pool(bounds, M, s)
+
+        ei = self._gp.acquisition_ei(X_cand, f_best_t)
+
+        erfc = None
+        if lp_radius is None:
+            try:
+                from scipy.special import erfc
+            except ImportError:
+                pass
+
+        if erfc is not None:
+            mu, sd = self._gp.predict(X_cand)     # GP (transformed) space
+            # Lipschitz estimate: max |dmu| / |dx| over random candidate
+            # pairs (distances in unit-cube coordinates, like the penalty).
+            rng = np.random.default_rng(s)
+            perm = rng.permutation(M)
+            dx = np.sqrt(((U - U[perm]) ** 2).sum(axis=1))
+            ok = dx > 1e-9
+            L = float(np.max(np.abs(mu - mu[perm])[ok] / dx[ok])) if ok.any() else 1.0
+            L = max(L, 1e-4)
+
+            penalty = np.ones(M)
+            excluded = np.zeros(M, dtype=bool)
+            batch = []
+            for _ in range(batch_size):
+                score = ei * penalty
+                # Hard-exclude already-picked candidates: when mu_idx <= m
+                # the Lipschitz exclusion ball is empty and greedy would
+                # otherwise re-pick the same pool point.
+                score[excluded] = -np.inf
+                idx = int(np.argmax(score))
+                excluded[idx] = True
+                batch.append(X_cand[idx].copy())
+                dist = np.sqrt(((U - U[idx][None, :]) ** 2).sum(axis=1))
+                z = (mu[idx] - f_best_t - L * dist) \
+                    / (np.sqrt(2.0) * max(sd[idx], 1e-9))
+                penalty *= 0.5 * erfc(z)
+            return batch
+
+        # Fallback: plain Gaussian repulsion with a fixed/heuristic radius.
+        r = lp_radius
+        if r is None:
+            ls = self._gp.get_lengthscales()
+            active, _, x_range = self._gp.get_normalization()
+            width = bounds[:, 1] - bounds[:, 0]
+            ls_orig = ls * x_range if active else ls
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ls_unit = ls_orig / np.where(width == 0.0, 1.0, width)
+            r = float(np.clip(0.5 * np.median(ls_unit), 0.02, 0.2))
+
+        penalty = np.ones(M)
+        batch = []
+        for _ in range(batch_size):
+            idx = int(np.argmax(ei * penalty))
+            batch.append(X_cand[idx].copy())
+            d2 = ((U - U[idx][None, :]) ** 2).sum(axis=1)
+            penalty *= 1.0 - np.exp(-d2 / (2.0 * r * r))
+        return batch
+
+    # ── Batch BO: greedy Monte-Carlo qEI over a candidate pool ────
+
+    def _suggest_batch_qei(self, batch_size, f_best_t, bounds, seed=None,
+                           pool_size=64, n_mc=128):
+        """Greedy Monte-Carlo qEI on a discrete candidate pool.
+
+        The joint-EI counterpart of the KB loop: draw coherent joint posterior
+        samples over the top-EI candidates (one predict_full_cov + one
+        Cholesky), then greedily add the point with the largest incremental
+
+            qEI(S + {c}) = E[ max(f_best - min_{x in S+{c}} f(x), 0) ]
+
+        estimated on shared sample paths. Greedy qEI is submodular, so this
+        is a (1 - 1/e) approximation of the joint optimum over the pool —
+        at a tiny fraction of the cost of optimizing q*D variables. Cost:
+        one C EI sweep + one pool covariance + O(pool * n_mc * q) numpy.
+        """
+        s = self._derive_seed(seed)
+        M = self._n_sobol_candidates
+        X_cand, _ = self._candidate_pool(bounds, M, s)
+
+        ei = self._gp.acquisition_ei(X_cand, f_best_t)
+        P = min(max(pool_size, batch_size), M)
+        top = np.argsort(ei)[::-1][:P]
+        pool = X_cand[top]
+
+        mean, cov = self._gp.predict_full_cov(pool)
+        scale = max(float(np.mean(np.diag(cov))), 1e-12)
+        L_c = None
+        for jit in (1e-9, 1e-7, 1e-5, 1e-3):
+            try:
+                L_c = np.linalg.cholesky(cov + jit * scale * np.eye(P))
+                break
+            except np.linalg.LinAlgError:
+                continue
+        rng = np.random.default_rng(s)
+        if L_c is None:
+            sd = np.sqrt(np.maximum(np.diag(cov), 0.0))
+            samples = mean[:, None] + sd[:, None] * rng.standard_normal((P, n_mc))
+        else:
+            samples = mean[:, None] + L_c @ rng.standard_normal((P, n_mc))
+
+        cur_min = np.full(n_mc, np.inf)
+        chosen = []
+        for _ in range(batch_size):
+            cand_min = np.minimum(samples, cur_min[None, :])      # (P, n_mc)
+            qei = np.maximum(f_best_t - cand_min, 0.0).mean(axis=1)
+            qei[chosen] = -np.inf
+            j = int(np.argmax(qei))
+            chosen.append(j)
+            cur_min = np.minimum(cur_min, samples[j])
+        return [pool[j].copy() for j in chosen]
+
     # ── Batch BO: Kriging Believer ───────────────────────────────
 
     def suggest_batch(self, batch_size, f_best=None, acq="ei", bounds=None,
-                      strategy="kb", seed=None):
+                      strategy="kb", seed=None, kappa=2.0):
         """Suggest a batch of points for parallel evaluation.
 
         Parameters
@@ -384,33 +770,72 @@ class OptimizerV2:
             Search bounds.
         strategy : str
             ``"kb"`` (default): Kriging-Believer greedy loop with the configured
-            ``batch_liar``. ``"ts"``: Thompson sampling — draw ``batch_size``
-            independent posterior samples over a Sobol candidate set and take the
-            minimizer of each. TS needs no fantasy/rollback and is diverse by
-            construction (this is the cheap *marginal* TS: samples use the
-            per-point posterior mean/std, not the joint covariance).
+            ``batch_liar`` (EI + fantasy rank-1 updates, rollback at the end).
+            ``"bucb"``: GP-BUCB — greedy LCB (mu - kappa*sigma, C-level
+            optimizer) with hallucinated mean-liar updates that only shrink
+            the variance; principled UCB-family batching.
+            ``"ts"``: cheap *marginal* Thompson sampling over a Sobol candidate
+            set (per-point mean/std, no correlations).
+            ``"ts_joint"``: joint Thompson sampling — coherent draws from the
+            full posterior covariance over the candidate set.
+            ``"ts_rff"``: pathwise Thompson sampling — random-Fourier-feature
+            posterior sample paths, each minimized continuously. The strongest
+            TS variant; also the natural basis for asynchronous BO.
+            ``"lp"``: local penalization (González-style Lipschitz exclusion
+            balls) — one batch EI evaluation, greedy picks; cheapest option.
+            ``"qei"``: greedy Monte-Carlo qEI over the top-EI candidate pool
+            using coherent joint posterior samples (submodular greedy, so a
+            (1-1/e) approximation of the joint optimum over the pool).
         seed : int or None
-            Random seed for the ``"ts"`` strategy (Sobol scramble + posterior
-            draws). When None, a seed is derived from the current training size,
-            so TS is deterministic given the GP state yet varies across BO
-            iterations. Ignored by the (deterministic) ``"kb"`` strategy.
+            Random seed for the stochastic strategies (Sobol scramble +
+            posterior draws). When None, a seed is derived from the
+            constructor-level seed salt and a hash of the observed targets:
+            deterministic given the optimizer state, varying across BO
+            iterations, and — unlike a size-derived seed — different across
+            study repetitions that start from different initial designs.
+            Ignored by the (deterministic) ``"kb"`` and ``"bucb"`` strategies.
+        kappa : float or None
+            Exploration weight for the ``"bucb"`` strategy (default 2.0);
+            ``None`` selects the GP-UCB growing schedule.
 
         Returns
         -------
         batch : list of ndarray
             Batch of suggested points.
         """
+        d = self._n_dim
+        if bounds is None:
+            bounds_arr = np.column_stack([np.zeros(d), np.ones(d)])
+        else:
+            bounds_arr = np.asarray(bounds, dtype=np.float64)
+
         if strategy == "ts":
             return self._suggest_batch_ts(batch_size, bounds, seed=seed)
+        if strategy == "bucb":
+            return self._suggest_batch_bucb(batch_size, bounds_arr, kappa)
+        if strategy == "ts_joint":
+            return self._suggest_batch_ts_joint(batch_size, bounds_arr,
+                                                seed=seed)
+        if strategy == "ts_rff":
+            return self._suggest_batch_ts_rff(batch_size, bounds_arr,
+                                              seed=seed)
+        if strategy in ("lp", "qei"):
+            fb = f_best
+            if fb is None and self._y is not None:
+                fb = float(np.min(self._y))
+            fb_t = self._transform_y_single(fb) if fb is not None else 0.0
+            if strategy == "lp":
+                return self._suggest_batch_lp(batch_size, fb_t, bounds_arr,
+                                              seed=seed)
+            return self._suggest_batch_qei(batch_size, fb_t, bounds_arr,
+                                           seed=seed)
+        if strategy != "kb":
+            raise ValueError(f"unknown batch strategy: {strategy!r}")
 
         if f_best is None and self._y is not None:
             f_best = float(np.min(self._y))
 
-        d = self._n_dim
-        if bounds is None:
-            bounds = np.column_stack([np.zeros(d), np.ones(d)])
-        else:
-            bounds = np.asarray(bounds, dtype=np.float64)
+        bounds = bounds_arr
         # Scale for duplicate detection: a fraction of the domain diagonal.
         diag = float(np.linalg.norm(bounds[:, 1] - bounds[:, 0])) or 1.0
         dup_tol = 1e-6 * diag
