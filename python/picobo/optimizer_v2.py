@@ -146,6 +146,19 @@ class OptimizerV2:
         designs) automatically get different candidate pools and posterior
         draws. ``None`` (default) derives purely from the data. A per-call
         ``seed=`` passed to :meth:`suggest_batch` overrides both.
+
+    Notes
+    -----
+    Per-observation noise (opt-in): when each observation's noise variance
+    is KNOWN (e.g. the sample variance of replicate measurements), pass it
+    via ``tell(X, y, noise_var=...)`` / ``tell_one(x, y, noise_var=...)`` /
+    ``tell_batch(X, y, noise_var=...)`` — the stochastic-kriging /
+    FixedNoiseGP pattern. The variances are given in ORIGINAL target units;
+    with ``y_standardize=True`` they are rescaled by ``1/y_std**2``
+    internally so they stay consistent with the standardized fit. With
+    ``optimize_noise=True`` (default) the learned scalar noise acts as a
+    global nugget on top of the fixed per-point variances. Off by default:
+    without ``noise_var`` the behavior is exactly the scalar-noise model.
     """
 
     def __init__(self, n_dim, kernel="matern52", noise=1e-4,
@@ -199,6 +212,11 @@ class OptimizerV2:
         self._y_mean = 0.0
         self._y_std = 1.0
 
+        # Fixed per-observation noise (opt-in; raw target units). None until
+        # a noise_var is passed to tell/tell_one/tell_batch; then one entry
+        # per observation, kept in step with self._y.
+        self._y_noise = None
+
         # Batch (Kriging-Believer) fantasy strategy — the "liar":
         #   "kb"          : fantasy = posterior mean (neutral; classic KB)
         #   "pessimistic" : fantasy = mean + kappa * std (suppresses re-picks,
@@ -242,20 +260,77 @@ class OptimizerV2:
             return y_t
         return y_t * self._y_std + self._y_mean
 
+    # ── Fixed per-observation noise (opt-in) ─────────────────────
+    # Raw-unit variances are stored in self._y_noise (one per observation,
+    # in step with self._y) and rescaled by 1/y_std^2 into the GP's
+    # standardized target space at fit/update time.
+
+    @staticmethod
+    def _check_noise(noise_var, n_expected):
+        nv = np.asarray(noise_var, dtype=np.float64).ravel()
+        if nv.size != n_expected:
+            raise ValueError(
+                f"noise_var has length {nv.size}, expected {n_expected} "
+                f"(one variance per observation)")
+        if not np.all(np.isfinite(nv)) or np.any(nv < 0.0):
+            raise ValueError("noise_var entries must be finite and >= 0")
+        return nv
+
+    def _append_noise(self, noise_var, count):
+        """Track noise for `count` new observations (self._y already grown).
+
+        Passing noise for some observations only is fine: points told
+        without noise_var get a fixed term of 0 (scalar noise still applies).
+        """
+        if noise_var is None and self._y_noise is None:
+            return
+        if self._y_noise is None:   # first noisy tell: backfill zeros
+            self._y_noise = np.zeros(len(self._y) - count)
+        new = (np.zeros(count) if noise_var is None
+               else self._check_noise(noise_var, count))
+        self._y_noise = np.append(self._y_noise, new)
+
+    def _fit_noise_kwarg(self):
+        """Noise vector in GP target space for a full/warm fit, or None.
+
+        Uses the CURRENT transform params, so call only after
+        :meth:`_transform_y` has run for this fit. Clears any stale GP
+        vector when per-observation noise is not in use.
+        """
+        if self._y_noise is None:
+            self._gp.clear_noise_vector()
+            return None
+        if self._y_standardize:
+            return self._y_noise / (self._y_std ** 2)
+        return self._y_noise
+
+    def _noise_single_t(self, noise_var):
+        """One observation's fixed noise term in GP target space."""
+        v = 0.0 if noise_var is None else float(noise_var)
+        return v / (self._y_std ** 2) if self._y_standardize else v
+
     # ── Data management ──────────────────────────────────────────
 
-    def tell(self, X, y):
+    def tell(self, X, y, noise_var=None):
         """Set full training data and fit.
 
         When optimize_noise=True (default), noise is learned jointly with
         other hyperparameters via L-BFGS — no separate grid search needed.
         Targets are standardized internally when y_standardize=True.
+
+        noise_var : array (N,), optional — KNOWN per-observation noise
+        variances in raw target units (opt-in; e.g. replicate variances).
+        See the class docstring's per-observation-noise note.
         """
         X = np.asarray(X, dtype=np.float64)
         y = np.asarray(y, dtype=np.float64).ravel()
         self._X = X.copy()
         self._y = y.copy()
-        self._gp.fit(X, self._transform_y(self._y), n_restarts=self._n_restarts)
+        self._y_noise = (None if noise_var is None
+                         else self._check_noise(noise_var, len(self._y)))
+        y_t = self._transform_y(self._y)
+        self._gp.fit(X, y_t, n_restarts=self._n_restarts,
+                     noise_var=self._fit_noise_kwarg())
 
         self._updates = 0
         self._noise_reopt_counter = 0
@@ -279,53 +354,68 @@ class OptimizerV2:
                 or ref_cov - d["loo_coverage95"] > self._adapt_cov_delta)
 
     def _adaptive_refit(self):
-        self._gp.fit_warm(self._X, self._transform_y(self._y),
-                          n_restarts=self._warm_restarts)
+        y_t = self._transform_y(self._y)
+        self._gp.fit_warm(self._X, y_t, n_restarts=self._warm_restarts,
+                          noise_var=self._fit_noise_kwarg())
         self._since_refit = 0
         self._adapt_ref = None
 
-    def tell_one(self, x_new, y_new):
-        """Add one observation with auto refit + periodic noise re-optimization."""
+    def tell_one(self, x_new, y_new, noise_var=None):
+        """Add one observation with auto refit + periodic noise re-optimization.
+
+        noise_var : float, optional — this observation's KNOWN noise variance
+        in raw target units (opt-in; see the class docstring).
+        """
         x_new = np.asarray(x_new, dtype=np.float64).ravel()
         y_new = float(y_new)
 
         if self._X is None:
             self._X = x_new.reshape(1, -1)
             self._y = np.array([y_new])
-            self._gp.fit(self._X, self._transform_y(self._y),
-                         n_restarts=self._n_restarts)
+            self._append_noise(noise_var, 1)
+            y_t = self._transform_y(self._y)
+            self._gp.fit(self._X, y_t, n_restarts=self._n_restarts,
+                         noise_var=self._fit_noise_kwarg())
             return
 
         self._X = np.vstack([self._X, x_new])
         self._y = np.append(self._y, y_new)
+        self._append_noise(noise_var, 1)
         self._updates += 1
         self._noise_reopt_counter += 1
 
         if self._strategy == "full":
-            self._gp.fit(self._X, self._transform_y(self._y),
-                         n_restarts=self._n_restarts)
+            y_t = self._transform_y(self._y)
+            self._gp.fit(self._X, y_t, n_restarts=self._n_restarts,
+                         noise_var=self._fit_noise_kwarg())
         elif self._strategy == "warm":
-            self._gp.fit_warm(self._X, self._transform_y(self._y),
-                              n_restarts=self._warm_restarts)
+            y_t = self._transform_y(self._y)
+            self._gp.fit_warm(self._X, y_t, n_restarts=self._warm_restarts,
+                              noise_var=self._fit_noise_kwarg())
         elif self._strategy == "periodic":
             if self._updates % self._refit_interval == 0:
-                self._gp.fit_warm(self._X, self._transform_y(self._y),
-                              n_restarts=self._warm_restarts)
+                y_t = self._transform_y(self._y)
+                self._gp.fit_warm(self._X, y_t,
+                                  n_restarts=self._warm_restarts,
+                                  noise_var=self._fit_noise_kwarg())
             else:
                 # Incremental rank-1 update reuses the stored transform params.
-                self._gp.update(x_new, self._transform_y_single(y_new))
+                self._gp.update(x_new, self._transform_y_single(y_new),
+                                noise_var=self._noise_single_t(noise_var))
         elif self._strategy == "adaptive":
-            self._gp.update(x_new, self._transform_y_single(y_new))
+            self._gp.update(x_new, self._transform_y_single(y_new),
+                            noise_var=self._noise_single_t(noise_var))
             self._since_refit += 1
             if self._adaptive_should_refit():
                 self._adaptive_refit()
         else:  # none
-            self._gp.update(x_new, self._transform_y_single(y_new))
+            self._gp.update(x_new, self._transform_y_single(y_new),
+                            noise_var=self._noise_single_t(noise_var))
 
         # With learn_noise=True, noise is re-optimized jointly during
         # fit_warm/fit calls — no separate grid search needed.
 
-    def tell_batch(self, X_new, y_new):
+    def tell_batch(self, X_new, y_new, noise_var=None):
         """Add a batch of observations with ONE refit decision for the batch.
 
         This is the intended way to feed back the results of a parallel batch
@@ -337,6 +427,9 @@ class OptimizerV2:
         Refit semantics match :meth:`tell_one`: 'full'/'warm' refit once per
         call; 'periodic' refits when the cumulative update count crosses a
         multiple of ``refit_interval``; 'none' never refits.
+
+        noise_var : array (q,), optional — the new observations' KNOWN noise
+        variances in raw target units (opt-in; see the class docstring).
         """
         X_new = np.atleast_2d(np.asarray(X_new, dtype=np.float64))
         y_new = np.asarray(y_new, dtype=np.float64).ravel()
@@ -344,45 +437,59 @@ class OptimizerV2:
         if q == 0:
             return
         if self._X is None:
-            self.tell(X_new, y_new)
+            self.tell(X_new, y_new, noise_var=noise_var)
             return
 
         self._X = np.vstack([self._X, X_new])
         self._y = np.append(self._y, y_new)
+        self._append_noise(noise_var, q)
         prev = self._updates
         self._updates += q
         self._noise_reopt_counter += q
 
+        def _new_noise_t():
+            """The q new points' fixed noise terms in GP target space."""
+            if self._y_noise is None:
+                return None
+            nv = self._y_noise[-q:]
+            return nv / (self._y_std ** 2) if self._y_standardize else nv
+
         if self._strategy == "full":
-            self._gp.fit(self._X, self._transform_y(self._y),
-                         n_restarts=self._n_restarts)
+            y_t = self._transform_y(self._y)
+            self._gp.fit(self._X, y_t, n_restarts=self._n_restarts,
+                         noise_var=self._fit_noise_kwarg())
         elif self._strategy == "warm":
-            self._gp.fit_warm(self._X, self._transform_y(self._y),
-                              n_restarts=self._warm_restarts)
+            y_t = self._transform_y(self._y)
+            self._gp.fit_warm(self._X, y_t, n_restarts=self._warm_restarts,
+                              noise_var=self._fit_noise_kwarg())
         elif self._strategy == "periodic":
             crossed = (self._updates // self._refit_interval) \
                     > (prev // self._refit_interval)
             if crossed:
-                self._gp.fit_warm(self._X, self._transform_y(self._y),
-                              n_restarts=self._warm_restarts)
+                y_t = self._transform_y(self._y)
+                self._gp.fit_warm(self._X, y_t,
+                                  n_restarts=self._warm_restarts,
+                                  noise_var=self._fit_noise_kwarg())
             else:
                 y_t = np.array([self._transform_y_single(v) for v in y_new])
-                self._gp.update_batch(X_new, y_t)
+                self._gp.update_batch(X_new, y_t, noise_var=_new_noise_t())
         elif self._strategy == "adaptive":
             y_t = np.array([self._transform_y_single(v) for v in y_new])
-            self._gp.update_batch(X_new, y_t)
+            self._gp.update_batch(X_new, y_t, noise_var=_new_noise_t())
             self._since_refit += q
             if self._adaptive_should_refit():
                 self._adaptive_refit()
         else:  # none
             y_t = np.array([self._transform_y_single(v) for v in y_new])
-            self._gp.update_batch(X_new, y_t)
+            self._gp.update_batch(X_new, y_t, noise_var=_new_noise_t())
 
     def refit(self, n_restarts=None):
         """Force a full refit."""
         if self._X is not None:
             nr = n_restarts if n_restarts is not None else self._n_restarts
-            self._gp.fit(self._X, self._transform_y(self._y), n_restarts=nr)
+            y_t = self._transform_y(self._y)
+            self._gp.fit(self._X, y_t, n_restarts=nr,
+                         noise_var=self._fit_noise_kwarg())
             self._updates = 0
             self._since_refit = 0
             self._adapt_ref = None

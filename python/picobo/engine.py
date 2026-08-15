@@ -68,6 +68,14 @@ class GP:
         via L-BFGS. Uses a LogNormal(-6, 1.5) prior on σn² matching BoTorch.
         After fit(), the learned noise is available via the noise_var property.
         Default False (fixed noise).
+
+    Notes
+    -----
+    Per-point observation noise (opt-in): when each observation's noise
+    variance is KNOWN (e.g. from replicate measurements), pass it as
+    ``fit(X, y, noise_var=array)`` — the stochastic-kriging / FixedNoiseGP
+    pattern. See :meth:`set_noise_vector`. The default remains a single
+    scalar (homoscedastic) noise.
     """
 
     def __init__(self, n_dim, kernel="rbf", noise=1e-6, ard_mode="full",
@@ -115,6 +123,70 @@ class GP:
 
     def set_noise(self, noise_var):
         _c.gp_set_noise(self._ptr, c_double(noise_var))
+
+    # ── Fixed per-point observation noise (opt-in) ────────────
+    # Stochastic-kriging / FixedNoiseGP pattern: a KNOWN variance per
+    # training point (e.g. from replicate measurements), added to the
+    # scalar `noise` on the kernel diagonal. Composes with learn_noise
+    # (the learned scalar becomes a global nugget on top). Off by
+    # default; the scalar-noise behavior is unchanged unless used.
+
+    @staticmethod
+    def _require_noise_vector_support():
+        if not _lib._HAS_NOISE_VECTOR:
+            raise RuntimeError(
+                "This libpicobo build does not support per-point noise "
+                "(gp_set_noise_vector missing) — rebuild the C library.")
+
+    def _noise_vector_arg(self, noise_var, n_expected):
+        """Validate a per-point noise array → contiguous float64 or raise."""
+        self._require_noise_vector_support()
+        nv = np.ascontiguousarray(noise_var, dtype=np.float64).ravel()
+        if n_expected is not None and nv.size != n_expected:
+            raise ValueError(
+                f"noise_var has length {nv.size}, expected {n_expected} "
+                f"(one variance per training point)")
+        if not np.all(np.isfinite(nv)) or np.any(nv < 0.0):
+            raise ValueError("noise_var entries must be finite and >= 0")
+        return nv
+
+    def set_noise_vector(self, noise_var):
+        """Set fixed per-point observation-noise variances (opt-in).
+
+        ``noise_var`` (length N) is ADDED per-point to the scalar ``noise``
+        on the kernel diagonal — the FixedNoiseGP / stochastic-kriging
+        pattern for known replicate variances. Entry i corresponds to
+        training point i of the next :meth:`fit` (usually pass
+        ``noise_var=`` to :meth:`fit` directly instead). ``None`` clears.
+        With ``learn_noise=True`` the learned scalar acts as a global
+        nugget on top of the fixed variances.
+        """
+        if noise_var is None:
+            self.clear_noise_vector()
+            return
+        nv = self._noise_vector_arg(noise_var, None)
+        ret = _c.gp_set_noise_vector(self._ptr, _ptr(nv), c_int(nv.size))
+        if ret != 0:
+            raise ValueError("gp_set_noise_vector rejected the input")
+
+    def clear_noise_vector(self):
+        """Remove the fixed per-point noise vector (back to scalar-only)."""
+        if _lib._HAS_NOISE_VECTOR:
+            _c.gp_clear_noise_vector(self._ptr)
+
+    def get_noise_vector(self):
+        """Active per-point noise terms (length ``n_train``), or ``None``."""
+        if not _lib._HAS_NOISE_VECTOR:
+            return None
+        n = self.n_train
+        out = np.zeros(max(n, 1), dtype=np.float64)
+        got = _c.gp_get_noise_vector(self._ptr, _ptr(out))
+        return out[:n] if got else None
+
+    @property
+    def has_noise_vector(self):
+        return (bool(_lib._HAS_NOISE_VECTOR)
+                and _c.gp_get_noise_vector(self._ptr, None) > 0)
 
     def set_learn_noise(self, flag=True):
         """Enable/disable joint noise optimization in L-BFGS.
@@ -209,7 +281,7 @@ class GP:
     # (e.g. a non-positive-definite kernel matrix that jitter could not rescue).
     _FIT_FAIL_SENTINEL = -1e20
 
-    def fit(self, X, y, n_restarts=3):
+    def fit(self, X, y, n_restarts=3, noise_var=None):
         """Fit the GP: optimize hyperparameters and factorize the kernel.
 
         Parameters
@@ -221,6 +293,11 @@ class GP:
         n_restarts : int
             Number of L-BFGS restarts for hyperparameter optimization
             (more restarts = more robust to local optima, slower).
+        noise_var : array (N,), optional
+            Fixed per-point observation-noise variances (opt-in; see
+            :meth:`set_noise_vector`). Added per-point to the scalar
+            ``noise`` on the kernel diagonal. ``None`` (default) keeps
+            the current setting — scalar-only unless a vector was set.
 
         Returns
         -------
@@ -231,6 +308,8 @@ class GP:
         y = np.ascontiguousarray(y, dtype=np.float64)
         N, D = X.shape
         assert D == self._n_dim, f"X has {D} dims, expected {self._n_dim}"
+        if noise_var is not None:
+            self.set_noise_vector(self._noise_vector_arg(noise_var, N))
         apply_for_n(N)
         lml = _c.gp_fit(self._ptr, _ptr(X), c_int(N), c_int(D),
                         _ptr(y), c_int(n_restarts))
@@ -271,19 +350,22 @@ class GP:
         return _c.gp_fit(self._ptr, _ptr(X), c_int(N), c_int(D),
                          _ptr(y), c_int(nr))
 
-    def fit_warm(self, X, y, n_restarts=1):
+    def fit_warm(self, X, y, n_restarts=1, noise_var=None):
         """Refit hyperparameters warm-started from the current solution.
 
         Cheaper than :meth:`fit` when the data has changed only slightly
         (e.g. one point added). With ``n_restarts > 1``, the extra restarts
         start from random points within the theta bounds so a long sequence
         of warm refits cannot stay trapped in a stale local optimum
-        (``theta_init_heuristic`` is never re-run either way). Returns the
-        log marginal likelihood.
+        (``theta_init_heuristic`` is never re-run either way). Optional
+        ``noise_var`` (length N) sets fixed per-point noise as in
+        :meth:`fit`. Returns the log marginal likelihood.
         """
         X = np.asfortranarray(X, dtype=np.float64)
         y = np.ascontiguousarray(y, dtype=np.float64)
         N, D = X.shape
+        if noise_var is not None:
+            self.set_noise_vector(self._noise_vector_arg(noise_var, N))
         apply_for_n(N)
         if n_restarts <= 1:
             return _c.gp_fit_warm(self._ptr, _ptr(X), c_int(N), c_int(D),
@@ -291,20 +373,37 @@ class GP:
         return _c.gp_fit_warm_restarts(self._ptr, _ptr(X), c_int(N),
                                        c_int(D), _ptr(y), c_int(n_restarts))
 
-    def update(self, x_new, y_new):
+    def update(self, x_new, y_new, noise_var=0.0):
         """Add one observation via a rank-1 Cholesky update (O(N^2)).
 
         Keeps the current hyperparameters; use :meth:`fit` or :meth:`fit_warm`
-        to re-optimize them. Returns the updated log marginal likelihood.
+        to re-optimize them. Optional ``noise_var`` (scalar, opt-in) is the
+        new point's fixed per-point noise term (see :meth:`set_noise_vector`).
+        Returns the updated log marginal likelihood.
         """
         x_new = np.ascontiguousarray(x_new, dtype=np.float64).ravel()
+        nv = float(noise_var)
+        if nv != 0.0:
+            if not np.isfinite(nv) or nv < 0.0:
+                raise ValueError("noise_var must be finite and >= 0")
+            self._require_noise_vector_support()
+            return _c.gp_update_noisy(self._ptr, _ptr(x_new),
+                                      c_double(float(y_new)), c_double(nv))
         return _c.gp_update(self._ptr, _ptr(x_new), c_double(float(y_new)))
 
-    def update_batch(self, X_new, y_new):
-        """Add several observations via successive rank-1 updates."""
+    def update_batch(self, X_new, y_new, noise_var=None):
+        """Add several observations via successive rank-1 updates.
+
+        Optional ``noise_var`` (length B, opt-in) gives each new point's
+        fixed per-point noise term (see :meth:`set_noise_vector`).
+        """
         X_new = np.asfortranarray(X_new, dtype=np.float64)
         y_new = np.ascontiguousarray(y_new, dtype=np.float64)
         B = X_new.shape[0]
+        if noise_var is not None:
+            nv = self._noise_vector_arg(noise_var, B)
+            return _c.gp_update_batch_noisy(self._ptr, _ptr(X_new),
+                                            _ptr(y_new), _ptr(nv), c_int(B))
         return _c.gp_update_batch(self._ptr, _ptr(X_new), _ptr(y_new),
                                   c_int(B))
 

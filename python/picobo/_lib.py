@@ -92,6 +92,27 @@ _lib.gp_set_learn_noise.argtypes = [c_void_p, c_int]
 _lib.gp_get_noise_var.restype = c_double
 _lib.gp_get_noise_var.argtypes = [c_void_p]
 
+# ── Fixed per-point observation noise (optional; builds > 0.4.0.7) ─
+# Guarded like the BLAS-thread symbols: an older libpicobo.so may not
+# export these. engine.py raises a clear error when they are absent.
+_HAS_NOISE_VECTOR = hasattr(_lib, "gp_set_noise_vector")
+if _HAS_NOISE_VECTOR:
+    _lib.gp_set_noise_vector.restype = c_int
+    _lib.gp_set_noise_vector.argtypes = [c_void_p, c_double_p, c_int]
+
+    _lib.gp_clear_noise_vector.restype = None
+    _lib.gp_clear_noise_vector.argtypes = [c_void_p]
+
+    _lib.gp_get_noise_vector.restype = c_int
+    _lib.gp_get_noise_vector.argtypes = [c_void_p, c_double_p]
+
+    _lib.gp_update_noisy.restype = c_double
+    _lib.gp_update_noisy.argtypes = [c_void_p, c_double_p, c_double, c_double]
+
+    _lib.gp_update_batch_noisy.restype = c_double
+    _lib.gp_update_batch_noisy.argtypes = [c_void_p, c_double_p, c_double_p,
+                                           c_double_p, c_int]
+
 _lib.gp_set_use_cg.restype = None
 _lib.gp_set_use_cg.argtypes = [c_void_p, c_int]
 

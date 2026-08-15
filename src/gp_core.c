@@ -73,7 +73,7 @@ rebuild_decomposition(gp_model_t* model)
 
     /* Add noise variance to diagonal */
     for (int i = 0; i < N; i++)
-        model->L[i + (size_t)i * N_alloc] += model->noise_var;
+        model->L[i + (size_t)i * N_alloc] += gp_noise_diag(model, i);
 
     /* 2. Cholesky factorize L with lda = N_alloc */
     {
@@ -87,7 +87,7 @@ rebuild_decomposition(gp_model_t* model)
                           model->X, N, N_alloc,
                           1, model->L, N_alloc);
             for (int i = 0; i < N; i++)
-                model->L[i + (size_t)i * N_alloc] += model->noise_var + 1e-6;
+                model->L[i + (size_t)i * N_alloc] += gp_noise_diag(model, i) + 1e-6;
             dpotrf_("L", &n, model->L, &lda, &info);
             if (info != 0)
                 return -1;
@@ -139,6 +139,7 @@ gp_create(int n_dim, gp_kernel_t kernel)
     model->kernel = kernel;
     model->noise_var = 1e-6;
     model->learn_noise = 0;
+    model->use_fixed_noise = 0;
 
     /* ARD mode: default is full ARD */
     model->ard_mode = GP_ARD_FULL;
@@ -185,8 +186,10 @@ gp_create(int n_dim, gp_kernel_t kernel)
     model->y     = (double*)calloc((size_t)model->N_alloc, sizeof(double));
     model->L     = (double*)calloc((size_t)model->N_alloc * model->N_alloc, sizeof(double));
     model->alpha = (double*)calloc((size_t)model->N_alloc, sizeof(double));
+    model->fixed_noise = (double*)calloc((size_t)model->N_alloc, sizeof(double));
 
-    if (!model->X || !model->y || !model->L || !model->alpha) {
+    if (!model->X || !model->y || !model->L || !model->alpha
+        || !model->fixed_noise) {
         gp_destroy(model);
         return NULL;
     }
@@ -253,6 +256,7 @@ gp_destroy(gp_model_t* model)
     free(model->y);
     free(model->L);
     free(model->alpha);
+    free(model->fixed_noise);
     free(model->work_N);
     free(model->work_N2);
     free(model->work_NN);
@@ -356,6 +360,47 @@ double
 gp_get_noise_var(const gp_model_t* model)
 {
     return model->noise_var;
+}
+
+int
+gp_set_noise_vector(gp_model_t* model, const double* noise_var, int n)
+{
+    if (!noise_var || n <= 0) {
+        gp_clear_noise_vector(model);
+        return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        if (!(noise_var[i] >= 0.0) || noise_var[i] != noise_var[i]
+            || noise_var[i] > 1e300)
+            return -1;
+    }
+
+    picobo_ensure_capacity(model, n);
+    memcpy(model->fixed_noise, noise_var, (size_t)n * sizeof(double));
+    /* Rows beyond n (appended later via gp_update) default to 0 */
+    for (int i = n; i < model->N_alloc; i++)
+        model->fixed_noise[i] = 0.0;
+    model->use_fixed_noise = 1;
+    return 0;
+}
+
+void
+gp_clear_noise_vector(gp_model_t* model)
+{
+    model->use_fixed_noise = 0;
+    if (model->fixed_noise)
+        memset(model->fixed_noise, 0,
+               (size_t)model->N_alloc * sizeof(double));
+}
+
+int
+gp_get_noise_vector(const gp_model_t* model, double* out)
+{
+    if (!model->use_fixed_noise)
+        return 0;
+    if (out)
+        memcpy(out, model->fixed_noise, (size_t)model->N * sizeof(double));
+    return model->N;
 }
 
 void
@@ -1214,6 +1259,13 @@ apply_refit_policy(gp_model_t* model)
 double
 gp_update(gp_model_t* model, const double* x_new, double y_new)
 {
+    return gp_update_noisy(model, x_new, y_new, 0.0);
+}
+
+double
+gp_update_noisy(gp_model_t* model, const double* x_new, double y_new,
+                double noise_var_new)
+{
     const int D = model->D;
     const int N_old = model->N;
     const int N_new = N_old + 1;
@@ -1222,6 +1274,11 @@ gp_update(gp_model_t* model, const double* x_new, double y_new)
     picobo_ensure_capacity(model, N_new);
 
     const int N_alloc = model->N_alloc;
+
+    /* Record the appended point's fixed per-point noise term */
+    if (noise_var_new > 0.0)
+        model->use_fixed_noise = 1;   /* earlier rows stay 0 */
+    model->fixed_noise[N_old] = noise_var_new;
 
     /* ── Append x_new to X with stride N_alloc ───────────────────── */
     /* model->X has stride N_alloc.  No repacking needed: just place
@@ -1282,7 +1339,7 @@ gp_update(gp_model_t* model, const double* x_new, double y_new)
     }
 
     /* Self-covariance + noise */
-    double k_self = kernel_self(model) + model->noise_var;
+    double k_self = kernel_self(model) + gp_noise_diag(model, N_old);
 
     /* ── Rank-1 Cholesky update ──────────────────────────────────── */
     if (cholesky_rank1_update(model->L, N_old, N_alloc,
@@ -1350,6 +1407,14 @@ double
 gp_update_batch(gp_model_t* model,
                 const double* X_new, const double* y_new, int B)
 {
+    return gp_update_batch_noisy(model, X_new, y_new, NULL, B);
+}
+
+double
+gp_update_batch_noisy(gp_model_t* model,
+                      const double* X_new, const double* y_new,
+                      const double* noise_var_new, int B)
+{
     const int D = model->D;
 
     if (B <= 0)
@@ -1362,7 +1427,8 @@ gp_update_batch(gp_model_t* model,
             double x_buf[PICOBO_MAX_DIM];
             for (int d = 0; d < D; d++)
                 x_buf[d] = X_new[b + (size_t)d * B];
-            lml = gp_update(model, x_buf, y_new[b]);
+            lml = gp_update_noisy(model, x_buf, y_new[b],
+                                  noise_var_new ? noise_var_new[b] : 0.0);
         }
         return lml;
     }
@@ -1371,6 +1437,14 @@ gp_update_batch(gp_model_t* model,
     const int N_new = N_old + B;
     picobo_ensure_capacity(model, N_new);
     const int N_alloc = model->N_alloc;
+
+    /* Record the appended points' fixed per-point noise terms */
+    for (int b = 0; b < B; b++) {
+        double nv = noise_var_new ? noise_var_new[b] : 0.0;
+        if (nv > 0.0)
+            model->use_fixed_noise = 1;
+        model->fixed_noise[N_old + b] = nv;
+    }
 
     /* ── Append rows (normalized if active) and centered targets ── */
     for (int b = 0; b < B; b++) {
@@ -1394,7 +1468,8 @@ gp_update_batch(gp_model_t* model,
             double x_buf[PICOBO_MAX_DIM];
             for (int d = 0; d < D; d++)
                 x_buf[d] = X_new[b + (size_t)d * B];
-            lml = gp_update(model, x_buf, y_new[b]);
+            lml = gp_update_noisy(model, x_buf, y_new[b],
+                                  noise_var_new ? noise_var_new[b] : 0.0);
         }
         return lml;
     }
@@ -1405,7 +1480,7 @@ gp_update_batch(gp_model_t* model,
     kernel_matrix(model, X_blk, B, N_alloc,
                   X_blk, B, N_alloc, 1 /* symmetric */, Kb, B);
     for (int b = 0; b < B; b++)
-        Kb[b + (size_t)b * B] += model->noise_var;
+        Kb[b + (size_t)b * B] += gp_noise_diag(model, N_old + b);
 
     /* ── Panel solve P = L11^{-1} Kc, corner S = Kb - P'P ─────────── */
     {
@@ -1425,7 +1500,8 @@ gp_update_batch(gp_model_t* model,
             double x_buf[PICOBO_MAX_DIM];
             for (int d = 0; d < D; d++)
                 x_buf[d] = X_new[b + (size_t)d * B];
-            lml = gp_update(model, x_buf, y_new[b]);
+            lml = gp_update_noisy(model, x_buf, y_new[b],
+                                  noise_var_new ? noise_var_new[b] : 0.0);
         }
         return lml;
     }

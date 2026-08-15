@@ -80,6 +80,13 @@ struct gp_model {
     double noise_var;
     int learn_noise;            /* 1 = include log(σn) in theta for joint L-BFGS */
 
+    /* Fixed per-point observation noise (stochastic-kriging pattern):
+     * when use_fixed_noise, diag entry i of K gets noise_var + fixed_noise[i].
+     * fixed_noise has length N_alloc; row i corresponds to training row i
+     * (same indexing as y), so gp_truncate needs no special handling. */
+    int use_fixed_noise;
+    double* fixed_noise;
+
     /* ARD mode */
     gp_ard_mode_t ard_mode;
     int n_theta;
@@ -160,6 +167,13 @@ struct gp_model {
  * so signal_var moves from n_theta-1 to n_theta-2. */
 static inline int gp_sv_index(const gp_model_t* m) {
     return m->n_theta - 1 - m->learn_noise;
+}
+
+/* ── Diagonal noise helper ─────────────────────────────────────── */
+/* Total observation-noise variance on diagonal entry i of K: the scalar
+ * (possibly learned) noise_var plus the optional fixed per-point term. */
+static inline double gp_noise_diag(const gp_model_t* m, int i) {
+    return m->noise_var + (m->use_fixed_noise ? m->fixed_noise[i] : 0.0);
 }
 
 /* ── Internal function declarations ────────────────────────────── */

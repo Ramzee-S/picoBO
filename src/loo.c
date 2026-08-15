@@ -52,7 +52,7 @@ compute_K_inv(gp_model_t* model)
 
     /* Add noise variance to the diagonal */
     for (int i = 0; i < N; i++)
-        model->K_inv[i + (size_t)i * N] += model->noise_var;
+        model->K_inv[i + (size_t)i * N] += gp_noise_diag(model, i);
 
     /* Cholesky factorize in-place (K_inv now holds L, tight stride N) */
     if (cholesky_factorize(model->K_inv, N, 1e-10) != 0)

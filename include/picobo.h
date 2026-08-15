@@ -117,6 +117,26 @@ int  gp_get_normalization(const gp_model_t* model,
 void gp_set_noise(gp_model_t* model, double noise_var);
 void gp_set_learn_noise(gp_model_t* model, int flag);
 double gp_get_noise_var(const gp_model_t* model);
+
+/* ── Fixed per-point observation noise (optional, off by default) ──
+ * Stochastic-kriging / FixedNoiseGP pattern: supply a KNOWN variance per
+ * training point (e.g. from replicate measurements). Entry i is ADDED to
+ * the scalar noise_var on diagonal entry i of the kernel matrix, so it
+ * composes with learn_noise (the learned scalar becomes a global nugget on
+ * top of the fixed per-point variances). No new hyperparameters.
+ *
+ * gp_set_noise_vector copies `noise_var[0..n-1]` (all entries must be
+ * finite and >= 0); row i corresponds to training row i of the NEXT
+ * gp_fit call (or the current training set if already fitted — call
+ * gp_recompute to apply). NULL or n <= 0 clears the vector. Points later
+ * appended via gp_update/gp_update_batch get a fixed term of 0 unless
+ * added through gp_update_noisy / gp_update_batch_noisy. Returns 0 on
+ * success, -1 on invalid input.
+ * gp_get_noise_vector fills out (length >= current N) with the active
+ * per-point terms and returns N, or 0 when no vector is active. */
+int  gp_set_noise_vector(gp_model_t* model, const double* noise_var, int n);
+void gp_clear_noise_vector(gp_model_t* model);
+int  gp_get_noise_vector(const gp_model_t* model, double* out);
 void gp_set_use_cg(gp_model_t* model, int use_cg);
 /* Choose the hyperparameter fitting objective (default GP_OBJ_LML). The LOO
  * objective always uses the Cholesky path (it needs the full diagonal of
@@ -171,12 +191,25 @@ double gp_fit_warm_restarts(gp_model_t* model,
 double gp_update(gp_model_t* model,
                  const double* x_new, double y_new);
 
+/* Like gp_update, but records `noise_var_new` as the appended point's fixed
+ * per-point noise term (see gp_set_noise_vector). gp_update is equivalent
+ * to noise_var_new = 0. */
+double gp_update_noisy(gp_model_t* model,
+                       const double* x_new, double y_new,
+                       double noise_var_new);
+
 /* Block Cholesky extension: one dtrsm panel solve + one B x B factorization
  * instead of B sequential rank-1 updates; the refit policy is applied once
  * per batch (counters advance by B). Falls back to sequential rank-1 updates
  * when B == 1, the model is unfitted, or the corner block is near-singular. */
 double gp_update_batch(gp_model_t* model,
                        const double* X_new, const double* y_new, int B);
+
+/* Like gp_update_batch, but noise_var_new (length B, or NULL for all-zero)
+ * gives each appended point's fixed per-point noise term. */
+double gp_update_batch_noisy(gp_model_t* model,
+                             const double* X_new, const double* y_new,
+                             const double* noise_var_new, int B);
 
 /* Seed the library-global RNG used by hyperparameter-optimization restarts.
  * Call immediately before gp_fit for reproducible fits; without seeding,

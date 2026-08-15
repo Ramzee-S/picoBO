@@ -53,7 +53,7 @@ lpl_prepare(gp_model_t* model, const double* theta, int save_K)
         memcpy(model->L, model->work_NN, (size_t)N * (size_t)N * sizeof(double));
 
     for (int i = 0; i < N; i++)
-        model->work_NN[i + (size_t)i * N] += model->noise_var;
+        model->work_NN[i + (size_t)i * N] += gp_noise_diag(model, i);
 
     if (cholesky_factorize(model->work_NN, N, 0) != 0) {
         kernel_matrix(model, model->X, N, N_alloc,
@@ -63,7 +63,7 @@ lpl_prepare(gp_model_t* model, const double* theta, int save_K)
             memcpy(model->L, model->work_NN,
                    (size_t)N * (size_t)N * sizeof(double));
         for (int i = 0; i < N; i++)
-            model->work_NN[i + (size_t)i * N] += model->noise_var;
+            model->work_NN[i + (size_t)i * N] += gp_noise_diag(model, i);
         if (cholesky_factorize(model->work_NN, N, 1e-6) != 0)
             return -1;
     }
@@ -226,12 +226,32 @@ compute_lpl_and_grad(gp_model_t* model,
     {
         const double nv = model->noise_var;
         double acc = 0.0;
-        for (int i = 0; i < N; i++) {
-            double Aii = A[i + (size_t)i * N];
-            double w_i = alpha[i] - nv * u[i];
-            double s_i = Aii - nv * rn2[i];
-            acc += (alpha[i] * w_i
-                    - 0.5 * (1.0 + alpha[i] * alpha[i] / Aii) * s_i) / Aii;
+        if (!model->use_fixed_noise) {
+            for (int i = 0; i < N; i++) {
+                double Aii = A[i + (size_t)i * N];
+                double w_i = alpha[i] - nv * u[i];
+                double s_i = Aii - nv * rn2[i];
+                acc += (alpha[i] * w_i
+                        - 0.5 * (1.0 + alpha[i] * alpha[i] / Aii) * s_i) / Aii;
+            }
+        } else {
+            /* Per-point diagonal ν_j = σn² + f_j: A K_nf = I - A diag(ν),
+             * so the scalar shortcut generalizes to weighted column sums
+             * (u and rn2 cannot be reused — the weights vary per column). */
+            for (int i = 0; i < N; i++) {
+                double Aii = A[i + (size_t)i * N];
+                double wsum = 0.0, ssum = 0.0;
+                for (int j = 0; j < N; j++) {
+                    double Aij  = A[i + (size_t)j * N];
+                    double nu_j = nv + model->fixed_noise[j];
+                    wsum += Aij * nu_j * alpha[j];
+                    ssum += Aij * Aij * nu_j;
+                }
+                double w_i = alpha[i] - wsum;
+                double s_i = Aii - ssum;
+                acc += (alpha[i] * w_i
+                        - 0.5 * (1.0 + alpha[i] * alpha[i] / Aii) * s_i) / Aii;
+            }
         }
         grad_out[sv_idx] = -acc;
     }

@@ -570,6 +570,50 @@ run_prior_tests()
 
 
 # ======================================================================
+# G. Fixed per-point observation noise (vs sklearn alpha array)
+# ======================================================================
+heading("G. Fixed Per-Point Noise Tests (validated against sklearn alpha)")
+
+
+def run_fixed_noise_tests():
+    from sklearn.gaussian_process import GaussianProcessRegressor
+
+    for kernel_name in KERNELS:
+        for N, D in [(20, 2), (50, 5)]:
+            rng = np.random.RandomState(123)
+            X, y = make_data(N, D, noise=0.05, seed=123)
+            nv = rng.uniform(1e-4, 5e-2, N)
+            ls = [0.5] * D
+            sigma_f2, base = 1.2, 1e-6
+
+            gp = GP(n_dim=D, kernel=kernel_name, noise=base)
+            gp.fit(X, y, n_restarts=0, noise_var=nv)
+            theta = np.concatenate([np.log(ls), [np.log(sigma_f2)]])
+            gp.set_theta(theta)
+            gp.recompute()
+
+            gpr = build_sklearn_gp(kernel_name, ls, sigma_f2, base + nv,
+                                   y.mean(), X, y)
+
+            Xq = np.random.RandomState(7).rand(30, D)
+            mu_p, sd_p = gp.predict(Xq)
+            mu_s, sd_s = gpr.predict(Xq, return_std=True)
+            mu_s = mu_s + y.mean()
+
+            tag = f"[G] {kernel_name} N={N} D={D}"
+            check(f"{tag} mean", np.max(np.abs(mu_p - mu_s)) < TOL_MEAN,
+                  f"maxdiff={np.max(np.abs(mu_p - mu_s)):.2e}")
+            check(f"{tag} std", np.max(np.abs(sd_p - sd_s)) < TOL_STD,
+                  f"maxdiff={np.max(np.abs(sd_p - sd_s)):.2e}")
+            lml_diff = abs(-gp.neg_lml(theta)
+                           - gpr.log_marginal_likelihood())
+            check(f"{tag} lml", lml_diff < 1e-6, f"diff={lml_diff:.2e}")
+
+
+run_fixed_noise_tests()
+
+
+# ======================================================================
 # Summary
 # ======================================================================
 heading("SUMMARY")

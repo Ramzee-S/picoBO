@@ -40,7 +40,7 @@ double compute_lml(gp_model_t* model, const double* theta)
                   1, model->work_NN, N);
 
     for (int i = 0; i < N; i++)
-        model->work_NN[i + (size_t)i * N] += model->noise_var;
+        model->work_NN[i + (size_t)i * N] += gp_noise_diag(model, i);
 
     /* Cholesky: work_NN = L */
     if (cholesky_factorize(model->work_NN, N, 0) != 0) {
@@ -48,7 +48,7 @@ double compute_lml(gp_model_t* model, const double* theta)
                       model->X, N, N_alloc,
                       1, model->work_NN, N);
         for (int i = 0; i < N; i++)
-            model->work_NN[i + (size_t)i * N] += model->noise_var;
+            model->work_NN[i + (size_t)i * N] += gp_noise_diag(model, i);
         if (cholesky_factorize(model->work_NN, N, 1e-6) != 0)
             return 1e20;
     }
@@ -124,7 +124,7 @@ double compute_lml_and_grad(gp_model_t* model,
 
     /* 3. Add noise and Cholesky */
     for (int i = 0; i < N; i++)
-        model->work_NN[i + (size_t)i * N] += model->noise_var;
+        model->work_NN[i + (size_t)i * N] += gp_noise_diag(model, i);
 
     if (cholesky_factorize(model->work_NN, N, 0) != 0) {
         /* Rebuild K, add noise+jitter, retry */
@@ -134,7 +134,7 @@ double compute_lml_and_grad(gp_model_t* model,
         if (grad_out)
             memcpy(model->L, model->work_NN, (size_t)N * (size_t)N * sizeof(double));
         for (int i = 0; i < N; i++)
-            model->work_NN[i + (size_t)i * N] += model->noise_var;
+            model->work_NN[i + (size_t)i * N] += gp_noise_diag(model, i);
         if (cholesky_factorize(model->work_NN, N, 1e-6) != 0) {
             if (grad_out)
                 for (int j = 0; j < n_theta; j++) grad_out[j] = 0.0;
@@ -270,7 +270,7 @@ double compute_lml_and_grad_cg(gp_model_t* model,
 
     /* Add noise */
     for (int i = 0; i < N; i++)
-        model->work_NN[i + (size_t)i * N] += model->noise_var;
+        model->work_NN[i + (size_t)i * N] += gp_noise_diag(model, i);
 
     /* Cholesky for log|K| only — use a temporary copy */
     double* L_tmp = (double*)malloc((size_t)N * (size_t)N * sizeof(double));

@@ -311,6 +311,21 @@ targets such as simulators. For genuinely **noisy** data set `learn_noise=True`
 nugget on noisy targets invites over/under-fitting. The default kernel is `rbf`
 (very smooth); use `matern52` (or `matern32`) for rough or physical responses.
 
+**Per-point noise (opt-in).** When each observation's noise variance is
+**known** — e.g. the sample variance of replicate measurements — pass it as an
+array: `gp.fit(X, y, noise_var=variances)` (the stochastic-kriging /
+`FixedNoiseGP` pattern; sklearn's `alpha` array). Entry *i* is added to the
+scalar `noise` on diagonal entry *i* of the kernel matrix, so points measured
+precisely are trusted and points measured noisily are downweighted — no new
+hyperparameters, no fitting-stability cost. Composes with `learn_noise=True`
+(the learned scalar becomes a global nugget on top). Incremental counterparts:
+`gp.update(x, y, noise_var=v)` and `gp.update_batch(X, y, noise_var=vs)`.
+The same option is available on the BO loop:
+`OptimizerV2.tell/tell_one/tell_batch(..., noise_var=...)` take variances in
+**raw target units** and rescale them internally under target standardization.
+Off by default — without `noise_var` the noise model is the single scalar
+described above.
+
 Incremental / advanced: `gp.update(x, y)` is a rank-1 Cholesky update (O(N²));
 `gp.update_batch(X_new, y_new)` extends by several points via one block Cholesky;
 `gp.predict_full_cov(X)` returns the joint posterior covariance;

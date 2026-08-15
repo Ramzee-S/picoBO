@@ -115,6 +115,13 @@ void picobo_ensure_capacity(gp_model_t* model, int N_needed)
     free(model->y);
     model->y = new_y;
 
+    /* ── fixed_noise: N_alloc, preserve existing data ─────────── */
+    double* new_fn = (double*)calloc((size_t)new_cap, sizeof(double));
+    if (model->fixed_noise && model->N > 0)
+        memcpy(new_fn, model->fixed_noise, (size_t)model->N * sizeof(double));
+    free(model->fixed_noise);
+    model->fixed_noise = new_fn;
+
     /* ── L: N_alloc * N_alloc, zero-fill new areas ───────────── */
     double* new_L = (double*)calloc((size_t)new_cap * new_cap, sizeof(double));
     if (model->L && model->N > 0) {
