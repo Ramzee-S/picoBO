@@ -8,10 +8,10 @@
 
 picoBO aims to enable high-performing, *fast* Bayesian Optimization (BO) for
 optimization problems with **small evaluation budgets** (roughly **N < 500**)
-and **low input dimensions**: the supported range is **D ≤ 50** (hard limit),
-and a warning is emitted from **D ≥ 20**, where GP surrogate quality at small
-budgets starts to degrade (consider `ard_mode="isotropic"` or `"grouped"`
-there).
+and **low input dimensions**: the supported range is **D ≤ 50** (hard limit,
+`GP_MAX_DIM` in `picobo.h`), and a warning is emitted from **D ≥ 20**, where
+GP surrogate quality at small budgets starts to degrade (consider
+`ard_mode="isotropic"` or `"grouped"` there).
 
 Many popular BO packages (e.g. BoTorch, HEBO) are designed for *expensive*
 optimization problems, where the cost of each function evaluation dominates the
@@ -322,6 +322,8 @@ unconstrained use.
 | `warm_restarts` | `1` | Restarts for warm refits; `> 1` adds random escape restarts (FAST, ~×n on warm refits only) |
 | `theta_prior` | `"none"` | `'none'` or `'dsp'` (dimension-scaled lengthscale prior → MAP fitting; composes with either `fit_objective` — FAST) |
 | `dsp_sigma` | `1.0` | Prior std (log-space) for `theta_prior='dsp'`; smaller = stronger regularization |
+| `adaptive_nlpd_delta` | `0.2` | For `refit_strategy='adaptive'`: early refit when `loo_nlpd` worsens by more than this since the last refit |
+| `adaptive_cov_delta` | `0.15` | For `refit_strategy='adaptive'`: early refit when `loo_coverage95` drops by more than this since the last refit |
 | `seed` | `None` | Seed salt for stochastic sampling (TS acquisition, batch strategies) |
 
 **Refit strategies** trade speed for accuracy. `"periodic"` (the default) does an
@@ -330,9 +332,10 @@ update — the best speed/quality balance for small budgets. `"none"` is fastest
 (rank-1 only); `"full"` is most accurate (full multi-restart refit every step).
 `"adaptive"` is `"periodic"` plus *early* warm refits whenever the LOO
 diagnostics degrade past thresholds (`adaptive_nlpd_delta`,
-`adaptive_cov_delta`) since the last refit — monitoring costs one O(N³)
-diagnostic per step (sub-ms at N≈100, ~10 ms at N≈500), so it is FAST at
-loop sizes. `tell_batch` advances the counter by the batch size and refits at
+`adaptive_cov_delta`; on a raw `GP` use `gp.set_refit_strategy("adaptive",
+interval)` + `gp.set_adaptive_thresholds(...)`) since the last refit —
+monitoring costs one O(N³) diagnostic per step (sub-ms at N≈100, ~10 ms at
+N≈500), so it is FAST at loop sizes. `tell_batch` advances the counter by the batch size and refits at
 most once per batch.
 
 ## How it works

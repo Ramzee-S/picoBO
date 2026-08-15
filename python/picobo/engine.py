@@ -53,7 +53,9 @@ class GP:
     Parameters
     ----------
     n_dim : int
-        Input dimensionality (1-128).
+        Input dimensionality. Hard limit 1-50 (``ValueError`` outside);
+        a ``UserWarning`` is emitted from 20 up, where small-budget GP-BO
+        surrogate quality degrades (consider isotropic/grouped ARD).
     kernel : str
         Kernel type: 'rbf', 'matern32', 'matern52'.
     noise : float
