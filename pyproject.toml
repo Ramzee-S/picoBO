@@ -1,10 +1,16 @@
 [build-system]
-requires = ["scikit-build-core>=0.10"]
+requires = [
+    "scikit-build-core>=0.10",
+    # A known-good, DYNAMIC_ARCH OpenBLAS. CMake links this when no explicit
+    # BLAS is pinned, so a source build is correct on any distro regardless of
+    # the system OpenBLAS (some, e.g. Ubuntu 0.3.20, have a buggy Cholesky).
+    "scipy-openblas32>=0.3.27",
+]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "picobo"
-version = "0.4.0.4"
+version = "0.4.0.5"
 description = "picoBO — a small, fast C/LAPACK engine for Bayesian optimization"
 readme = "README.md"
 license = {text = "MIT"}
@@ -23,7 +29,12 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Mathematics",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = ["numpy>=1.20"]
+# scipy-openblas32 is a runtime dependency so that a *source* install finds the
+# OpenBLAS it linked against (picobo/libpicobo.so has an $ORIGIN-relative RPATH
+# into the sibling scipy_openblas32/ package). Redistributable wheels vendor the
+# library instead (auditwheel/delocate), making this dependency redundant there;
+# it is kept for the common `pip install .` / `pip install git+...` path.
+dependencies = ["numpy>=1.20", "scipy-openblas32>=0.3.27"]
 
 [project.urls]
 Homepage = "https://github.com/Ramzee-S/picoBO"
@@ -50,11 +61,17 @@ NATIVE_ARCH = "OFF"
 testpaths = ["tests"]
 addopts = "-v --tb=short"
 
-# ── Wheels: cibuildwheel builds redistributable wheels in CI. The build
-#    container installs a system OpenBLAS (standard BLAS/LAPACK symbols) and
-#    gfortran; CMake links them and auditwheel vendors OpenBLAS + libgfortran
-#    into the wheel, making it self-contained. The numerics self-check runs as
-#    the wheel test, so any bad-BLAS build fails instead of shipping. ──
+# ── Wheels: cibuildwheel builds redistributable wheels in CI. The BLAS comes
+#    from the scipy-openblas32 build dependency (a known-good, DYNAMIC_ARCH
+#    OpenBLAS); CMake links it (see the BLAS section in CMakeLists.txt) and
+#    auditwheel/delocate vendors it — plus libgfortran for the bundled Fortran
+#    L-BFGS-B — into the wheel, making it self-contained. The numerics
+#    self-check runs as the wheel test, so any bad-BLAS build fails instead of
+#    shipping.
+#    CPU floor: picoBO's own C is compiled -march=x86-64-v3 (NATIVE_ARCH=OFF
+#    below), i.e. the wheels require an AVX2-capable CPU (Intel Haswell / AMD
+#    Excavator, ~2013+). The vendored OpenBLAS is DYNAMIC_ARCH and dispatches at
+#    runtime, so it stays optimal across CPUs regardless of this floor. ──
 [tool.cibuildwheel]
 build = "cp38-* cp39-* cp310-* cp311-* cp312-* cp313-*"
 skip = "*-musllinux_* *_i686"
@@ -63,6 +80,15 @@ test-requires = ["pytest", "scipy", "scikit-learn"]
 test-command = "python -c \"import picobo; picobo.verify_numerics()\" && pytest {project}/tests -q"
 
 [tool.cibuildwheel.linux]
-# AlmaLinux 8 image: has openblas-devel + gcc-gfortran in its default repos.
 manylinux-x86_64-image = "manylinux_2_28"
-before-all = "dnf install -y openblas-devel gcc-gfortran"
+# gfortran is required to compile the vendored Fortran L-BFGS-B. The BLAS itself
+# is supplied by the scipy-openblas32 build dependency (not a system package),
+# so no openblas-devel is needed here.
+before-all = "dnf install -y gcc-gfortran"
+# scipy-openblas32 is a build dependency, but it is installed into pip's
+# *isolated* build env, which is deleted before auditwheel runs -- so auditwheel
+# cannot find libscipy_openblas.so to vendor it (it is linked via an ephemeral
+# /tmp/build-env path). Install it into the container python too and copy its
+# shared objects to a persistent standard location so auditwheel locates and
+# bundles them. (This is the pattern SciPy's own wheels use.)
+before-build = "pip install scipy-openblas32 && cp -av \"$(python -c 'import scipy_openblas32 as s; print(s.get_lib_dir())')\"/lib*.so* /usr/local/lib/ && ldconfig"

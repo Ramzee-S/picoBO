@@ -68,16 +68,39 @@ ask/tell loop, the low-level GP, and noisy objectives.
 
 ## Installation
 
-**Requirements:** CMake >= 3.16, C compiler (gcc/clang), gfortran (for the
-bundled Fortran L-BFGS-B), BLAS/LAPACK (OpenBLAS recommended),
-Python >= 3.8, NumPy >= 1.20.
+Pick whichever fits: a **prebuilt wheel** (no build tools, nothing to compile),
+a **source install** (builds the C library for you), or a **development build**
+(in-tree, for hacking on picoBO).
 
-> **A note on OpenBLAS.** A few OpenBLAS builds have a buggy Cholesky that can
-> silently return wrong results. picoBO guards against this automatically:
-> `import picobo` runs a fast numerics self-check and raises loudly if the
-> linked BLAS is bad, so you get a clear error instead of wrong numbers. If it
-> ever triggers, switch to a recent OpenBLAS (conda-forge, or the one bundled
-> with NumPy/SciPy). The prebuilt wheels bundle a known-good OpenBLAS.
+### Option 1 — Prebuilt wheel (recommended; no compiler needed)
+
+Self-contained wheels bundle a known-good OpenBLAS, so there is nothing to build
+and no BLAS to install. They are produced by the `wheels` CI workflow for
+CPython 3.8–3.13 on Linux x86-64.
+
+```bash
+# Once published to PyPI (planned):
+pip install picobo
+```
+
+Until then, download the wheel for your Python version from the latest
+[GitHub Actions `wheels` run](https://github.com/Ramzee-S/picoBO/actions/workflows/wheels.yml)
+(or a tagged release) and install it directly:
+
+```bash
+pip install picobo-*-cp311-cp311-manylinux_2_28_x86_64.whl
+```
+
+> **CPU requirement:** the Linux wheels are compiled for `x86-64-v3` and need an
+> **AVX2-capable CPU** (Intel Haswell / AMD Excavator, ~2013 or newer). On older
+> CPUs, install from source instead (Option 2). The bundled OpenBLAS is
+> `DYNAMIC_ARCH` and picks the best kernel for your CPU at run time.
+
+### Option 2 — From source (pip)
+
+**Requirements:** CMake >= 3.16, a C compiler (gcc/clang), gfortran (for the
+bundled Fortran L-BFGS-B), Python >= 3.8, NumPy >= 1.20. A known-good OpenBLAS is
+pulled in automatically — **no system BLAS required** (see the OpenBLAS note).
 
 Installing from source builds the C library automatically (via
 `scikit-build-core` + CMake — no separate build step):
@@ -94,12 +117,45 @@ cd picoBO
 pip install .          # or: ./install.sh   (detects a good BLAS, then installs)
 ```
 
-`install.sh --build-only` compiles the C library in-tree for development
-(`export PYTHONPATH=$PWD/python:$PYTHONPATH`); `install.sh --test` also runs the
-test suite.
+### Option 3 — Development build (in-tree)
 
-> Prebuilt wheels (self-contained, with OpenBLAS bundled) are produced by the
-> `wheels` CI workflow and will be published per release.
+```bash
+git clone https://github.com/Ramzee-S/picoBO && cd picoBO
+./install.sh --build-only              # compile libpicobo into python/picobo/
+export PYTHONPATH="$PWD/python:$PYTHONPATH"
+```
+
+`install.sh --test` builds, installs, and runs the test suite.
+
+### The OpenBLAS note (and choosing a different BLAS)
+
+> A few OpenBLAS builds have a buggy Cholesky that can silently return wrong
+> results (Ubuntu's *system* OpenBLAS 0.3.20 is a known example). picoBO avoids
+> this by default: a source install builds against **`scipy-openblas32`** (a
+> known-good, `DYNAMIC_ARCH` OpenBLAS maintained by the SciPy project, pulled in
+> automatically as a build + runtime dependency), so it is correct on any distro
+> regardless of the system BLAS. Prebuilt wheels bundle the same known-good
+> OpenBLAS. As a backstop, `import picobo` runs a fast numerics self-check and
+> raises loudly if a bad BLAS ever slips through.
+>
+> To build against a *different* BLAS (e.g. a tuned system OpenBLAS or MKL),
+> either turn the default off:
+>
+> ```bash
+> pip install . --config-settings=cmake.define.PICOBO_USE_SCIPY_OPENBLAS=OFF
+> ```
+>
+> or pin a specific `libopenblas.so` explicitly (this always wins):
+>
+> ```bash
+> GOOD=/path/to/libopenblas.so   # e.g. $CONDA_PREFIX/lib/libopenblas.so
+> pip install --force-reinstall --no-cache-dir . \
+>     --config-settings=cmake.define.BLAS_LIBRARIES=$GOOD \
+>     --config-settings=cmake.define.LAPACK_LIBRARIES=$GOOD
+> ```
+>
+> `./install.sh` detects and pins a good local OpenBLAS for you (used for the
+> development build). The `.so`'s RPATH then keeps that BLAS at runtime.
 
 ## Usage
 
