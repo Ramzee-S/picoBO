@@ -16,7 +16,10 @@ from .optimizer import Optimizer
 def minimize(objective, d, budget, bounds=None, seed=42,
              n_initial=None, kernel="matern32", optimize_noise=True,
              refit_interval=5, n_restarts=2,
-             n_sobol_candidates=2048, n_local_starts=5, max_lbfgs_iter=20):
+             n_sobol_candidates=2048, n_local_starts=5, max_lbfgs_iter=20,
+             fit_objective="lml", select_by="nlml", warm_restarts=1,
+             theta_prior="none", dsp_sigma=1.0,
+             refit_strategy="periodic"):
     """Run Bayesian Optimization to minimize an objective function.
 
     Parameters
@@ -48,6 +51,25 @@ def minimize(objective, d, budget, bounds=None, seed=42,
         Multi-start L-BFGS refinement.
     max_lbfgs_iter : int
         Max L-BFGS iterations per start.
+    fit_objective : str
+        Hyperparameter fitting objective: 'lml' (default, FAST) or 'loo'
+        (LOO pseudo-likelihood — SLOW with the full-ARD setup used here;
+        see :class:`Optimizer`).
+    select_by : str
+        Multi-restart winner criterion: 'nlml' (default) or 'loo'
+        (CV-based restart selection — FAST; see :class:`Optimizer`).
+    warm_restarts : int
+        Restarts for the periodic warm refits (default 1; values > 1 add
+        random escape restarts — FAST).
+    theta_prior : str
+        'none' (default) or 'dsp': dimension-scaled lengthscale prior —
+        MAP fitting, composes with either objective (FAST).
+    dsp_sigma : float
+        Prior std (log-space) for theta_prior='dsp' (default 1.0).
+    refit_strategy : str
+        'periodic' (default), 'full', 'warm', 'none', or 'adaptive'
+        (periodic ceiling + early refits on LOO-diagnostic degradation;
+        see :class:`Optimizer`).
 
     Returns
     -------
@@ -71,11 +93,14 @@ def minimize(objective, d, budget, bounds=None, seed=42,
     # alternation). This is the recommended, measured pipeline.
     surr = Optimizer(
         n_dim=d, kernel=kernel, noise=1e-4,
-        refit_strategy="periodic", refit_interval=refit_interval,
+        refit_strategy=refit_strategy, refit_interval=refit_interval,
         n_restarts=n_restarts, n_sobol_candidates=n_sobol_candidates,
         n_local_starts=n_local_starts, max_local_iters=max_lbfgs_iter,
         optimize_noise=optimize_noise,
         y_standardize=True, power_transform=True, acq_strategy="ei_ts",
+        fit_objective=fit_objective, select_by=select_by,
+        warm_restarts=warm_restarts,
+        theta_prior=theta_prior, dsp_sigma=dsp_sigma,
     )
 
     # Initial design: Sobol

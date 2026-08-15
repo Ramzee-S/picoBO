@@ -125,6 +125,12 @@ rebuild_decomposition(gp_model_t* model)
 gp_model_t*
 gp_create(int n_dim, gp_kernel_t kernel)
 {
+    /* Hard dimension limit: internal per-dimension stack buffers are sized
+     * for a bounded D, and GP-BO at small budgets stops being useful well
+     * before this bound anyway. */
+    if (n_dim < 1 || n_dim > GP_MAX_DIM)
+        return NULL;
+
     gp_model_t* model = (gp_model_t*)calloc(1, sizeof(gp_model_t));
     if (!model) return NULL;
 
@@ -202,9 +208,17 @@ gp_create(int n_dim, gp_kernel_t kernel)
     model->y_mean = 0.0;
     model->lml = 0.0;
 
+    /* Objective / selection defaults */
+    model->fit_objective = GP_OBJ_LML;
+    model->restart_selection = GP_SELECT_NLML;
+
     /* Refit defaults */
     model->refit_strategy = GP_REFIT_NONE;
     model->refit_interval = 5;
+    model->warm_restarts = 1;
+    model->adapt_nlpd_delta = 0.2;
+    model->adapt_cov_delta = 0.15;
+    model->adapt_ref_valid = 0;
     model->max_incremental = 20;
     model->updates_since_refit = 0;
     model->incremental_updates = 0;
@@ -981,14 +995,15 @@ gp_fit(gp_model_t* model,
     model->K_inv_valid = 0;
     model->incremental_updates = 0;
     model->updates_since_refit = 0;
+    model->adapt_ref_valid = 0;
 
     return model->lml;
 }
 
 double
-gp_fit_warm(gp_model_t* model,
-            const double* X, int N, int D,
-            const double* y)
+gp_fit_warm_restarts(gp_model_t* model,
+                     const double* X, int N, int D,
+                     const double* y, int n_restarts)
 {
     /* Validate dimensions */
     if (D != model->D)
@@ -1050,8 +1065,10 @@ gp_fit_warm(gp_model_t* model,
         }
     }
 
-    /* Warm start: 0 restarts (only current theta), max 50 iterations */
-    hyperopt_multi_restart(model, 1, 50);
+    /* Restart 0 warm-starts from the current theta (theta_init_heuristic
+     * is intentionally NOT re-run); restarts 1..n-1 are random escape
+     * hatches within the theta bounds. Max 50 iterations per restart. */
+    hyperopt_multi_restart(model, n_restarts, 50);
 
     /* Write back learned noise from theta */
     if (model->learn_noise) {
@@ -1087,8 +1104,17 @@ gp_fit_warm(gp_model_t* model,
     model->K_inv_valid = 0;
     model->incremental_updates = 0;
     model->updates_since_refit = 0;
+    model->adapt_ref_valid = 0;
 
     return model->lml;
+}
+
+double
+gp_fit_warm(gp_model_t* model,
+            const double* X, int N, int D,
+            const double* y)
+{
+    return gp_fit_warm_restarts(model, X, N, D, y, 1);
 }
 
 /* Shared post-update refit policy: decides from the strategy and the
@@ -1112,6 +1138,30 @@ apply_refit_policy(gp_model_t* model)
         if (model->updates_since_refit >= model->refit_interval)
             do_refit = 1;
         break;
+    case GP_REFIT_ADAPTIVE:
+        /* Periodic ceiling first (avoids the diagnostic cost when a refit
+         * is due anyway), then the LOO degradation triggers. */
+        if (model->updates_since_refit >= model->refit_interval) {
+            do_refit = 1;
+            break;
+        }
+        {
+            gp_diagnostics_t d = gp_loo_diagnostics(model);
+            if (d.n_theta == 0)
+                break;   /* diagnostics unavailable (e.g. K_inv failed) */
+            if (!model->adapt_ref_valid) {
+                /* First check since the last refit: establish the baseline */
+                model->adapt_ref_nlpd = d.loo_nlpd;
+                model->adapt_ref_cov = d.loo_coverage95;
+                model->adapt_ref_valid = 1;
+                break;
+            }
+            if (d.loo_nlpd - model->adapt_ref_nlpd > model->adapt_nlpd_delta
+                || model->adapt_ref_cov - d.loo_coverage95
+                       > model->adapt_cov_delta)
+                do_refit = 1;
+        }
+        break;
     }
 
     if (model->incremental_updates >= model->max_incremental)
@@ -1126,7 +1176,11 @@ apply_refit_policy(gp_model_t* model)
         break;
     case GP_REFIT_WARM:
     case GP_REFIT_PERIODIC:
-        hyperopt_multi_restart(model, 1, 50);
+    case GP_REFIT_ADAPTIVE:
+        hyperopt_multi_restart(model,
+                               model->warm_restarts > 0
+                                   ? model->warm_restarts : 1,
+                               50);
         break;
     case GP_REFIT_NONE:
         break;
@@ -1154,6 +1208,7 @@ apply_refit_policy(gp_model_t* model)
     model->updates_since_refit = 0;
     model->incremental_updates = 0;
     model->K_inv_valid = 0;
+    model->adapt_ref_valid = 0;   /* re-baseline diagnostics after refit */
 }
 
 double
@@ -1516,6 +1571,32 @@ gp_set_refit_strategy(gp_model_t* model,
     model->refit_interval = interval;
 }
 
+void
+gp_set_warm_restarts(gp_model_t* model, int n_restarts)
+{
+    model->warm_restarts = n_restarts > 0 ? n_restarts : 1;
+}
+
+void
+gp_set_adaptive_thresholds(gp_model_t* model,
+                           double nlpd_delta, double cov_delta)
+{
+    model->adapt_nlpd_delta = nlpd_delta;
+    model->adapt_cov_delta = cov_delta;
+}
+
+void
+gp_set_fit_objective(gp_model_t* model, gp_fit_objective_t objective)
+{
+    model->fit_objective = (int)objective;
+}
+
+void
+gp_set_restart_selection(gp_model_t* model, gp_restart_select_t mode)
+{
+    model->restart_selection = (int)mode;
+}
+
 /* ================================================================== */
 /*                       DIAGNOSTICS HELPERS                           */
 /* ================================================================== */
@@ -1542,4 +1623,28 @@ gp_neg_lml_grad(gp_model_t* model,
     }
 
     return compute_lml_and_grad(model, theta, grad_out);
+}
+
+double
+gp_neg_lpl(gp_model_t* model, const double* theta)
+{
+    if (model->N == 0)
+        return 1e20;
+
+    return compute_lpl(model, theta);
+}
+
+double
+gp_neg_lpl_grad(gp_model_t* model,
+                const double* theta, double* grad_out)
+{
+    if (model->N == 0) {
+        if (grad_out) {
+            for (int j = 0; j < model->n_theta; j++)
+                grad_out[j] = 0.0;
+        }
+        return 1e20;
+    }
+
+    return compute_lpl_and_grad(model, theta, grad_out);
 }

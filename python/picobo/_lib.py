@@ -58,6 +58,20 @@ class GPDiagnostics(ctypes.Structure):
     ]
 
 
+# ── k-fold CV result struct ───────────────────────────────────────
+class GPKFoldResult(ctypes.Structure):
+    _fields_ = [
+        ("rmse", c_double),
+        ("r2", c_double),
+        ("nlpd", c_double),
+        ("nlpd_joint", c_double),
+        ("coverage95", c_double),
+        ("max_error", c_double),
+        ("k", c_int),
+        ("n", c_int),
+    ]
+
+
 # ── Lifecycle ─────────────────────────────────────────────────────
 _lib.gp_create.restype = c_void_p
 _lib.gp_create.argtypes = [c_int, c_int]
@@ -80,6 +94,18 @@ _lib.gp_get_noise_var.argtypes = [c_void_p]
 
 _lib.gp_set_use_cg.restype = None
 _lib.gp_set_use_cg.argtypes = [c_void_p, c_int]
+
+_lib.gp_set_fit_objective.restype = None
+_lib.gp_set_fit_objective.argtypes = [c_void_p, c_int]
+
+_lib.gp_set_restart_selection.restype = None
+_lib.gp_set_restart_selection.argtypes = [c_void_p, c_int]
+
+_lib.gp_set_warm_restarts.restype = None
+_lib.gp_set_warm_restarts.argtypes = [c_void_p, c_int]
+
+_lib.gp_set_adaptive_thresholds.restype = None
+_lib.gp_set_adaptive_thresholds.argtypes = [c_void_p, c_double, c_double]
 
 _lib.gp_set_theta.restype = None
 _lib.gp_set_theta.argtypes = [c_void_p, c_double_p]
@@ -122,6 +148,10 @@ _lib.gp_fit.argtypes = [c_void_p, c_double_p, c_int, c_int, c_double_p, c_int]
 
 _lib.gp_fit_warm.restype = c_double
 _lib.gp_fit_warm.argtypes = [c_void_p, c_double_p, c_int, c_int, c_double_p]
+
+_lib.gp_fit_warm_restarts.restype = c_double
+_lib.gp_fit_warm_restarts.argtypes = [c_void_p, c_double_p, c_int, c_int,
+                                      c_double_p, c_int]
 
 _lib.gp_update.restype = c_double
 _lib.gp_update.argtypes = [c_void_p, c_double_p, c_double]
@@ -177,6 +207,15 @@ _lib.gp_neg_lml.argtypes = [c_void_p, c_double_p]
 
 _lib.gp_neg_lml_grad.restype = c_double
 _lib.gp_neg_lml_grad.argtypes = [c_void_p, c_double_p, c_double_p]
+
+_lib.gp_neg_lpl.restype = c_double
+_lib.gp_neg_lpl.argtypes = [c_void_p, c_double_p]
+
+_lib.gp_neg_lpl_grad.restype = c_double
+_lib.gp_neg_lpl_grad.argtypes = [c_void_p, c_double_p, c_double_p]
+
+_lib.gp_kfold_diagnostics.restype = GPKFoldResult
+_lib.gp_kfold_diagnostics.argtypes = [c_void_p, c_int, ctypes.c_uint]
 
 # ── Info ──────────────────────────────────────────────────────────
 _lib.gp_get_n_train.restype = c_int

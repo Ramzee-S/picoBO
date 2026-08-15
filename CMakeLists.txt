@@ -53,6 +53,7 @@ set(PICOBO_SOURCES
     src/kernels_grad.c
     src/cholesky.c
     src/likelihood.c
+    src/pseudo_lik.c
     src/hyperopt.c
     src/predict.c
     src/acquisition.c

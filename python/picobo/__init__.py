@@ -16,6 +16,7 @@ Layers:
 """
 
 from .engine import GP, seed_rng
+from .model_select import fit_auto
 from .optimizer import Optimizer
 from .optimizer_v2 import OptimizerV2
 from .minimize import minimize
@@ -23,9 +24,10 @@ from .cobo_adapter import PicoBOSurrogate
 from .pathwise import PathwiseSampler
 from ._selftest import verify_numerics
 
-__version__ = "0.4.0.3"
+__version__ = "0.4.0.4"
 __all__ = [
     "GP",
+    "fit_auto",
     "Optimizer",
     "OptimizerV2",
     "minimize",

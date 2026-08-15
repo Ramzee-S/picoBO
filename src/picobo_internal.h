@@ -125,6 +125,15 @@ struct gp_model {
     /* Refit strategy */
     gp_refit_strategy_t refit_strategy;
     int refit_interval;
+    int warm_restarts;        /* restarts for policy-driven warm refits */
+
+    /* Adaptive refit state (GP_REFIT_ADAPTIVE): reference diagnostics from
+     * just after the last refit, and degradation thresholds. */
+    double adapt_nlpd_delta;
+    double adapt_cov_delta;
+    double adapt_ref_nlpd;
+    double adapt_ref_cov;
+    int    adapt_ref_valid;
     int updates_since_refit;
     int incremental_updates;
     int max_incremental;
@@ -139,6 +148,11 @@ struct gp_model {
 
     /* Solver mode: 0 = Cholesky (default), 1 = hybrid CG for large N */
     int use_cg;
+
+    /* Fitting objective (gp_fit_objective_t) and multi-restart selection
+     * criterion (gp_restart_select_t) */
+    int fit_objective;
+    int restart_selection;
 };
 
 /* ── Signal variance index helper ─────────────────────────────── */
@@ -173,6 +187,18 @@ void kernel_grad(const gp_model_t* model,
                  const double* K, int ldk,
                  const double* Q, int ldq,
                  double* grad_out);     /* length n_theta */
+/* Fill base such that dK/d(log ls_p)[i,j] = base[i,j] * c_p[i,j], where
+ * c_p[i,j] = sum over dims d in group p of (x_id - x_jd)^2 / ls_d^2.
+ * For RBF base = K (noise-free); for Matern it is the radial prefactor. */
+void kernel_grad_base(const gp_model_t* model,
+                      const double* X, int N, int lda_X,
+                      const double* K, int ldk,
+                      double* base_out, int ldb);
+/* Materialize G = dK/d(log ls_p) (full symmetric N x N) from base. */
+void kernel_grad_matrix_ls(const gp_model_t* model,
+                           const double* X, int N, int lda_X,
+                           const double* base, int ldb,
+                           int p, double* G_out, int ldg);
 
 /* cholesky.c */
 int  cholesky_factorize(double* A, int N, double jitter);
@@ -188,6 +214,11 @@ double compute_lml_and_grad(gp_model_t* model,
                             const double* theta, double* grad_out);
 double compute_lml_and_grad_cg(gp_model_t* model,
                                 const double* theta, double* grad_out);
+
+/* pseudo_lik.c — negative LOO pseudo-likelihood objective */
+double compute_lpl(gp_model_t* model, const double* theta);
+double compute_lpl_and_grad(gp_model_t* model,
+                            const double* theta, double* grad_out);
 
 /* hyperopt.c */
 double hyperopt_lbfgsb(gp_model_t* model, double* theta,

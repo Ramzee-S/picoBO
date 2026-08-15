@@ -251,9 +251,15 @@ class Optimizer:
     ard_mode : str
         ARD mode: 'isotropic', 'grouped', 'full'.
     refit_strategy : str
-        'full', 'warm', 'periodic', 'none'.
+        'full', 'warm', 'periodic', 'none', or 'adaptive'. 'adaptive' is
+        'periodic' (rank-1 updates, warm refit at the refit_interval
+        ceiling) plus EARLY warm refits whenever the LOO diagnostics
+        degrade past adaptive_nlpd_delta / adaptive_cov_delta since the
+        last refit. Monitoring costs one O(N^3) diagnostic per tell
+        (sub-ms at N~100, ~10 ms at N~500) — FAST at loop sizes.
     refit_interval : int
-        Refit every K updates (for 'periodic' strategy).
+        Refit every K updates (for 'periodic'; the fallback ceiling for
+        'adaptive').
     n_restarts : int
         Number of random restarts for full hyperopt.
     n_sobol_candidates : int
@@ -306,6 +312,39 @@ class Optimizer:
         If True, automatically select between copula and standardize based
         on the target distribution (skewness/kurtosis). Re-evaluated at
         each refit. Overrides y_standardize, copula_transform, power_transform.
+    fit_objective : str
+        Hyperparameter fitting objective: 'lml' (default, FAST — the
+        benchmarked fast path) or 'loo' (LOO pseudo-likelihood — more
+        robust under kernel misspecification; its gradient costs one N x N
+        gemm per lengthscale parameter, so it is **SLOW with the default
+        ard_mode='full'** and near-LML cost only with
+        ard_mode='isotropic'/'grouped'; intended for offline fits).
+    select_by : str
+        Multi-restart winner criterion: 'nlml' (default, objective value)
+        or 'loo' (lowest LOO NLPD — CV-based selection at one extra O(N^3)
+        inverse per restart, with analytic-gradient optimization kept).
+        FAST; safe inside the BO loop.
+    warm_restarts : int
+        Restarts for warm refits ('warm'/'periodic' strategies). Default 1
+        (pure warm start, unchanged behavior); values > 1 add random escape
+        restarts so theta cannot stay trapped in a stale local optimum.
+        FAST (~×n on the warm refits only; milliseconds at loop sizes).
+    theta_prior : str
+        Hyperprior on the kernel log-hyperparameters: 'none' (default) or
+        'dsp' (dimension-scaled lengthscale prior, mean log(sqrt(D)/4)).
+        Turns the fit into MAP estimation; composes with BOTH objectives
+        (fit_objective='lml' -> MAP type-II ML, 'loo' -> MAP-regularized
+        LOO pseudo-likelihood). FAST — priors add O(n_theta) terms only.
+        For a custom Gaussian prior use :meth:`set_theta_prior`.
+    dsp_sigma : float
+        Prior standard deviation (in log-space) for theta_prior='dsp'
+        (default 1.0; smaller = stronger regularization toward the mean).
+    adaptive_nlpd_delta : float
+        For refit_strategy='adaptive': early refit when loo_nlpd worsens
+        by more than this since the last refit (default 0.2).
+    adaptive_cov_delta : float
+        For refit_strategy='adaptive': early refit when loo_coverage95
+        drops by more than this since the last refit (default 0.15).
     seed : int or None
         Seed salt for stochastic sampling (the Thompson-sampling acquisition
         and ``suggest_batch(strategy="ts_rff")``). Per-call seeds derive from
@@ -332,13 +371,30 @@ class Optimizer:
                  adaptive_candidates=False,
                  copula_transform=False,
                  adaptive_y=False,
+                 fit_objective="lml",
+                 select_by="nlml",
+                 warm_restarts=1,
+                 theta_prior="none",
+                 dsp_sigma=1.0,
+                 adaptive_nlpd_delta=0.2,
+                 adaptive_cov_delta=0.15,
                  seed=None):
         self._gp = GP(n_dim, kernel=kernel, noise=noise,
                           ard_mode=ard_mode,
                           learn_noise=optimize_noise)
+        if fit_objective != "lml":
+            self._gp.set_fit_objective(fit_objective)
+        if select_by != "nlml":
+            self._gp.set_restart_selection(select_by)
+        if theta_prior == "dsp":
+            self._gp.set_dsp_prior(dsp_sigma)
+        elif theta_prior != "none":
+            raise ValueError(
+                f"theta_prior must be 'none' or 'dsp', got {theta_prior!r}")
         self._n_dim = n_dim
         self._kernel = kernel
         self._n_restarts = n_restarts
+        self._warm_restarts = warm_restarts
         # Seed salt for stochastic acquisition/batch sampling; per-call seeds
         # are derived from this plus a hash of the observed targets (see
         # optimizer_v2.derive_seed), so runs reproduce while independent
@@ -349,6 +405,13 @@ class Optimizer:
         self._updates = 0
         self._X = None
         self._y = None
+
+        # Adaptive refit state: updates since the last refit, and the LOO
+        # diagnostics baseline measured after it.
+        self._adapt_nlpd_delta = adaptive_nlpd_delta
+        self._adapt_cov_delta = adaptive_cov_delta
+        self._since_refit = 0
+        self._adapt_ref = None
 
         # C-level acquisition optimization parameters
         self._n_sobol_candidates_base = n_sobol_candidates
@@ -627,10 +690,28 @@ class Optimizer:
         self._gp.fit(X_fit, y_fit, n_restarts=self._n_restarts)
         self._updates = 0
         self._acq_step = 0
+        self._since_refit = 0
+        self._adapt_ref = None
 
         # Compute theta ensemble after fit
         if self._theta_ensemble:
             self._compute_theta_samples()
+
+    def _adaptive_should_refit(self):
+        """Adaptive strategy: refit at the periodic ceiling, or early when
+        the LOO diagnostics degraded past the thresholds since the last
+        refit. Costs one O(N^3) diagnostic per call."""
+        if self._since_refit >= self._refit_interval:
+            return True
+        d = self._gp.diagnostics()
+        if d["n_theta"] == 0:
+            return False
+        if self._adapt_ref is None:
+            self._adapt_ref = (d["loo_nlpd"], d["loo_coverage95"])
+            return False
+        ref_nlpd, ref_cov = self._adapt_ref
+        return (d["loo_nlpd"] - ref_nlpd > self._adapt_nlpd_delta
+                or ref_cov - d["loo_coverage95"] > self._adapt_cov_delta)
 
     def tell_one(self, x_new, y_new):
         """Add one observation with auto refit management."""
@@ -666,7 +747,7 @@ class Optimizer:
             self._update_warp_params()
             X_fit = self._warp_X(self._X)
             y_fit = self._transform_y(self._y)
-            self._gp.fit_warm(X_fit, y_fit)
+            self._gp.fit_warm(X_fit, y_fit, n_restarts=self._warm_restarts)
             if self._theta_ensemble:
                 self._compute_theta_samples()
         elif self._strategy == "periodic":
@@ -674,12 +755,27 @@ class Optimizer:
                 self._update_warp_params()
                 X_fit = self._warp_X(self._X)
                 y_fit = self._transform_y(self._y)
-                self._gp.fit_warm(X_fit, y_fit)
+                self._gp.fit_warm(X_fit, y_fit,
+                                  n_restarts=self._warm_restarts)
                 if self._theta_ensemble:
                     self._compute_theta_samples()
             else:
                 y_t = self._transform_y_single(y_new)
                 self._gp.update(x_warped, y_t)
+        elif self._strategy == "adaptive":
+            y_t = self._transform_y_single(y_new)
+            self._gp.update(x_warped, y_t)
+            self._since_refit += 1
+            if self._adaptive_should_refit():
+                self._update_warp_params()
+                X_fit = self._warp_X(self._X)
+                y_fit = self._transform_y(self._y)
+                self._gp.fit_warm(X_fit, y_fit,
+                                  n_restarts=self._warm_restarts)
+                if self._theta_ensemble:
+                    self._compute_theta_samples()
+                self._since_refit = 0
+                self._adapt_ref = None
         else:  # none
             y_t = self._transform_y_single(y_new)
             self._gp.update(x_warped, y_t)
@@ -719,7 +815,7 @@ class Optimizer:
             self._update_warp_params()
             X_fit = self._warp_X(self._X)
             y_fit = self._transform_y(self._y)
-            self._gp.fit_warm(X_fit, y_fit)
+            self._gp.fit_warm(X_fit, y_fit, n_restarts=self._warm_restarts)
             if self._theta_ensemble:
                 self._compute_theta_samples()
 
@@ -739,6 +835,13 @@ class Optimizer:
                 _refit_warm()
             else:
                 _incremental()
+        elif self._strategy == "adaptive":
+            _incremental()
+            self._since_refit += q
+            if self._adaptive_should_refit():
+                _refit_warm()
+                self._since_refit = 0
+                self._adapt_ref = None
         else:  # none
             _incremental()
 
@@ -751,8 +854,33 @@ class Optimizer:
             y_fit = self._transform_y(self._y)
             self._gp.fit(X_fit, y_fit, n_restarts=nr)
             self._updates = 0
+            self._since_refit = 0
+            self._adapt_ref = None
             if self._theta_ensemble:
                 self._compute_theta_samples()
+
+    # ── Hyperpriors (MAP fitting) ────────────────────────────────
+
+    def set_dsp_prior(self, sigma=1.0):
+        """Enable the dimension-scaled lengthscale prior (MAP fitting).
+
+        Equivalent to ``theta_prior='dsp'`` in the constructor; takes effect
+        at the next (re)fit. Composes with both fitting objectives.
+        """
+        self._gp.set_dsp_prior(sigma)
+
+    def set_theta_prior(self, mean, var):
+        """Enable a custom Gaussian prior on the kernel log-hyperparameters.
+
+        ``mean``/``var`` have length ``n_theta`` (the noise entry, when
+        ``optimize_noise=True``, keeps its built-in LogNormal prior and
+        ignores these). Takes effect at the next (re)fit.
+        """
+        self._gp.set_prior(mean, var)
+
+    def clear_prior(self):
+        """Remove any kernel hyperprior (back to pure ML / LOO fitting)."""
+        self._gp.clear_prior()
 
     # ── Prediction ───────────────────────────────────────────────
 

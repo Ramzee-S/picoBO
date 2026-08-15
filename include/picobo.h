@@ -13,6 +13,14 @@
 
 #include <stddef.h>
 
+/* Hard upper limit on the input dimension D. picoBO targets small
+ * evaluation budgets, where GP-BO quality degrades well before this bound
+ * (expect degradation from D ~ 20); the hard limit exists because internal
+ * per-dimension stack buffers are sized for a bounded D and because beyond
+ * it the method is no longer meaningfully better than random search at
+ * small budgets. gp_create returns NULL for D outside [1, GP_MAX_DIM]. */
+#define GP_MAX_DIM 50
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -37,7 +45,31 @@ typedef enum {
     GP_REFIT_WARM     = 1,
     GP_REFIT_NONE     = 2,
     GP_REFIT_PERIODIC = 3,
+    GP_REFIT_ADAPTIVE = 4,   /* periodic ceiling + early warm refit when the
+                                LOO diagnostics degrade beyond the thresholds
+                                set by gp_set_adaptive_thresholds. Monitoring
+                                costs one O(N^3) inverse per update. */
 } gp_refit_strategy_t;
+
+/* ── Fitting objective ────────────────────────────────────────── */
+typedef enum {
+    GP_OBJ_LML = 0,   /* FAST (default): Type-II ML, negative log marginal
+                         likelihood — the benchmarked fast path */
+    GP_OBJ_LOO = 1,   /* LOO pseudo-likelihood (R&W 5.4.2); gradient costs
+                         one N x N gemm per lengthscale parameter — near-LML
+                         cost with isotropic/grouped ARD (FAST), SLOW with
+                         full ARD (one gemm per dimension): intended for
+                         offline fits, not fast BO loops */
+} gp_fit_objective_t;
+
+/* ── Multi-restart selection criterion ────────────────────────── */
+typedef enum {
+    GP_SELECT_NLML = 0,   /* FAST (default): pick the restart with the best
+                             objective value */
+    GP_SELECT_LOO  = 1,   /* FAST: pick the restart with the best LOO NLPD
+                             (one extra O(N^3) inverse per restart — safe
+                             inside the BO loop) */
+} gp_restart_select_t;
 
 /* ── Opaque GP model handle ───────────────────────────────────── */
 typedef struct gp_model gp_model_t;
@@ -54,6 +86,20 @@ typedef struct {
     int    n_theta;
     int    ard_mode;
 } gp_diagnostics_t;
+
+/* ── Exact k-fold CV result (block leave-one-out identity) ────── */
+typedef struct {
+    double rmse;         /* root mean squared held-out error */
+    double r2;           /* coefficient of determination */
+    double nlpd;         /* mean per-point negative log predictive density */
+    double nlpd_joint;   /* joint fold NLPD (full fold covariance), per point:
+                            sum over folds of the joint Gaussian NLPD divided
+                            by n. Equals nlpd when k = N. */
+    double coverage95;   /* fraction of errors within 1.96 * predictive std */
+    double max_error;    /* maximum absolute held-out error */
+    int    k;            /* number of folds actually used */
+    int    n;            /* number of points scored (excludes skipped folds) */
+} gp_kfold_result_t;
 
 /* ── Lifecycle ────────────────────────────────────────────────── */
 
@@ -72,6 +118,15 @@ void gp_set_noise(gp_model_t* model, double noise_var);
 void gp_set_learn_noise(gp_model_t* model, int flag);
 double gp_get_noise_var(const gp_model_t* model);
 void gp_set_use_cg(gp_model_t* model, int use_cg);
+/* Choose the hyperparameter fitting objective (default GP_OBJ_LML). The LOO
+ * objective always uses the Cholesky path (it needs the full diagonal of
+ * K^{-1}), so use_cg is ignored while it is active. */
+void gp_set_fit_objective(gp_model_t* model, gp_fit_objective_t objective);
+/* Choose how hyperopt_multi_restart picks the winning restart (default
+ * GP_SELECT_NLML). With GP_SELECT_LOO, restarts are still optimized on the
+ * fitting objective (analytic gradients) but the winner is the restart with
+ * the lowest LOO NLPD — cheap CV robustness under kernel misspecification. */
+void gp_set_restart_selection(gp_model_t* model, gp_restart_select_t mode);
 void gp_set_theta(gp_model_t* model, const double* theta);
 void gp_get_theta(const gp_model_t* model, double* theta_out);
 void gp_set_theta_bounds(gp_model_t* model,
@@ -103,6 +158,15 @@ double gp_fit(gp_model_t* model,
 double gp_fit_warm(gp_model_t* model,
                    const double* X, int N, int D,
                    const double* y);
+
+/* Warm refit with escape hatch: restart 0 warm-starts from the current
+ * theta (like gp_fit_warm — theta_init_heuristic is NOT re-run), restarts
+ * 1..n_restarts-1 start from random points within the theta bounds so a
+ * warm-refit sequence cannot stay trapped in a stale local optimum.
+ * gp_fit_warm is equivalent to n_restarts = 1. */
+double gp_fit_warm_restarts(gp_model_t* model,
+                            const double* X, int N, int D,
+                            const double* y, int n_restarts);
 
 double gp_update(gp_model_t* model,
                  const double* x_new, double y_new);
@@ -136,6 +200,20 @@ double gp_ei_value_grad(gp_model_t* model, const double* x,
 
 void gp_set_refit_strategy(gp_model_t* model,
                            gp_refit_strategy_t strategy, int interval);
+
+/* Restarts used by the automatic refit policy's warm refits (strategies
+ * GP_REFIT_WARM / GP_REFIT_PERIODIC after gp_update). Default 1 (pure warm
+ * start, historical behavior); values > 1 add random escape restarts like
+ * gp_fit_warm_restarts. */
+void gp_set_warm_restarts(gp_model_t* model, int n_restarts);
+
+/* Degradation thresholds for GP_REFIT_ADAPTIVE (defaults 0.2 / 0.15): an
+ * early warm refit triggers when, relative to the diagnostics measured
+ * after the last refit, loo_nlpd worsens by more than nlpd_delta OR
+ * loo_coverage95 drops by more than cov_delta. The refit_interval passed
+ * to gp_set_refit_strategy remains the periodic fallback ceiling. */
+void gp_set_adaptive_thresholds(gp_model_t* model,
+                                double nlpd_delta, double cov_delta);
 
 /* ── Prediction ───────────────────────────────────────────────── */
 
@@ -208,8 +286,24 @@ double gp_optimize_noise_fast(gp_model_t* model);
 
 gp_diagnostics_t gp_loo_diagnostics(const gp_model_t* model);
 
+/* Exact k-fold CV at the model's current hyperparameters via the block
+ * leave-one-out identity: for a held-out fold F, the residuals are
+ * (A_FF)^{-1} alpha_F and the predictive covariance is (A_FF)^{-1}, where
+ * A = (K + sigma_n^2 I)^{-1}. Costs one O(N^3) inverse (cached across calls)
+ * plus k small Choleskys of size N/k — no refits. k is clamped to [2, N];
+ * k = N reproduces gp_loo_diagnostics exactly. The fold assignment is a
+ * seeded shuffle, so results are deterministic for a given seed. */
+gp_kfold_result_t gp_kfold_diagnostics(const gp_model_t* model,
+                                       int k, unsigned int seed);   /* FAST */
+
 double gp_neg_lml(gp_model_t* model, const double* theta);
 double gp_neg_lml_grad(gp_model_t* model,
+                       const double* theta, double* grad_out);
+
+/* Negative LOO pseudo-likelihood (sum of LOO NLPDs, plus the same theta
+ * priors as the LML objective) and its analytic gradient (R&W eq. 5.13). */
+double gp_neg_lpl(gp_model_t* model, const double* theta);
+double gp_neg_lpl_grad(gp_model_t* model,
                        const double* theta, double* grad_out);
 
 /* ── Info ─────────────────────────────────────────────────────── */

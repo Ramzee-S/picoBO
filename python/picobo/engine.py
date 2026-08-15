@@ -1,7 +1,15 @@
 """Thin ctypes wrapper around the picobo C library."""
 
+import ctypes
+import warnings
+
 import numpy as np
 from . import _lib
+
+#: Hard upper limit on the input dimension (mirrors GP_MAX_DIM in picobo.h).
+MAX_DIM = 50
+#: Dimension from which a quality warning is emitted at model creation.
+WARN_DIM = 20
 
 _c = _lib._lib
 c_int = _lib.c_int
@@ -61,6 +69,24 @@ class GP:
 
     def __init__(self, n_dim, kernel="rbf", noise=1e-6, ard_mode="full",
                  learn_noise=False):
+        n_dim = int(n_dim)
+        if n_dim < 1 or n_dim > MAX_DIM:
+            raise ValueError(
+                f"n_dim={n_dim} is outside the supported range "
+                f"[1, {MAX_DIM}]. picoBO targets low-dimensional problems "
+                f"at small evaluation budgets; beyond D={MAX_DIM} GP-BO in "
+                f"this regime is not meaningfully better than random search."
+            )
+        if n_dim >= WARN_DIM:
+            warnings.warn(
+                f"n_dim={n_dim}: picoBO's surrogate quality degrades for "
+                f"D >= {WARN_DIM} at small evaluation budgets (full-ARD "
+                f"lengthscales become poorly identified). Consider "
+                f"ard_mode='isotropic' or 'grouped', and interpret results "
+                f"with care.",
+                UserWarning,
+                stacklevel=2,
+            )
         kernel_id = KERNELS.get(kernel, 0)
         self._ptr = _c.gp_create(c_int(n_dim), c_int(kernel_id))
         if not self._ptr:
@@ -240,17 +266,24 @@ class GP:
         return _c.gp_fit(self._ptr, _ptr(X), c_int(N), c_int(D),
                          _ptr(y), c_int(nr))
 
-    def fit_warm(self, X, y):
+    def fit_warm(self, X, y, n_restarts=1):
         """Refit hyperparameters warm-started from the current solution.
 
         Cheaper than :meth:`fit` when the data has changed only slightly
-        (e.g. one point added). Returns the log marginal likelihood.
+        (e.g. one point added). With ``n_restarts > 1``, the extra restarts
+        start from random points within the theta bounds so a long sequence
+        of warm refits cannot stay trapped in a stale local optimum
+        (``theta_init_heuristic`` is never re-run either way). Returns the
+        log marginal likelihood.
         """
         X = np.asfortranarray(X, dtype=np.float64)
         y = np.ascontiguousarray(y, dtype=np.float64)
         N, D = X.shape
-        return _c.gp_fit_warm(self._ptr, _ptr(X), c_int(N), c_int(D),
-                              _ptr(y))
+        if n_restarts <= 1:
+            return _c.gp_fit_warm(self._ptr, _ptr(X), c_int(N), c_int(D),
+                                  _ptr(y))
+        return _c.gp_fit_warm_restarts(self._ptr, _ptr(X), c_int(N),
+                                       c_int(D), _ptr(y), c_int(n_restarts))
 
     def update(self, x_new, y_new):
         """Add one observation via a rank-1 Cholesky update (O(N^2)).
@@ -282,10 +315,64 @@ class GP:
         return _c.gp_truncate(self._ptr, c_int(int(n)))
 
     def set_refit_strategy(self, strategy, interval=5):
-        strategies = {"full": 0, "warm": 1, "none": 2, "periodic": 3}
+        strategies = {"full": 0, "warm": 1, "none": 2, "periodic": 3,
+                      "adaptive": 4}
         _c.gp_set_refit_strategy(self._ptr,
                                  c_int(strategies[strategy]),
                                  c_int(interval))
+
+    def set_adaptive_thresholds(self, nlpd_delta=0.2, cov_delta=0.15):
+        """Degradation thresholds for the 'adaptive' refit strategy.
+
+        Relative to the LOO diagnostics measured after the last refit, an
+        early warm refit triggers when ``loo_nlpd`` worsens by more than
+        ``nlpd_delta`` OR ``loo_coverage95`` drops by more than
+        ``cov_delta``; the ``interval`` from :meth:`set_refit_strategy`
+        remains the periodic fallback ceiling. Monitoring costs one O(N^3)
+        inverse per update (sub-ms at N~100, ~10 ms at N~500).
+        """
+        _c.gp_set_adaptive_thresholds(self._ptr, c_double(nlpd_delta),
+                                      c_double(cov_delta))
+
+    def set_warm_restarts(self, n_restarts):
+        """Restarts for the C-level automatic refit policy's warm refits. FAST
+        (multiplies the warm-refit cost by ~n; still milliseconds at BO-loop
+        sizes).
+
+        Applies to the 'warm'/'periodic' refit strategies triggered from
+        :meth:`update` (see :meth:`set_refit_strategy`). Default 1 (pure
+        warm start); values > 1 add random escape restarts so theta cannot
+        stay trapped in a stale local optimum. The Python-side counterpart
+        for explicit refits is ``fit_warm(..., n_restarts=...)``.
+        """
+        _c.gp_set_warm_restarts(self._ptr, c_int(int(n_restarts)))
+
+    def set_fit_objective(self, objective):
+        """Choose the hyperparameter fitting objective.
+
+        ``"lml"`` (default, FAST) is Type-II maximum likelihood — the fast
+        path used by all benchmarks. ``"loo"`` is the LOO pseudo-likelihood
+        (Rasmussen & Williams 5.4.2) — more robust under kernel
+        misspecification, but its gradient costs one N x N matrix multiply
+        per lengthscale parameter: near-LML cost with
+        ``ard_mode="isotropic"``/``"grouped"`` (FAST), **SLOW with full ARD**
+        (one gemm per dimension per gradient evaluation — intended for
+        offline fitting, not fast BO loops).
+        """
+        objectives = {"lml": 0, "loo": 1}
+        _c.gp_set_fit_objective(self._ptr, c_int(objectives[objective]))
+
+    def set_restart_selection(self, mode):
+        """Choose how multi-restart fits pick the winning restart. FAST.
+
+        ``"nlml"`` (default) keeps the restart with the best objective
+        value. ``"loo"`` keeps the restart with the lowest LOO NLPD —
+        restarts are still optimized on the fitting objective with analytic
+        gradients; only the winner is chosen by cross-validation (one extra
+        O(N^3) inverse per restart — cheap; safe inside the BO loop).
+        """
+        modes = {"nlml": 0, "loo": 1}
+        _c.gp_set_restart_selection(self._ptr, c_int(modes[mode]))
 
     # ── Prediction ────────────────────────────────────────────
 
@@ -430,6 +517,31 @@ class GP:
             "ard_mode": ARD_MODES_INV.get(diag.ard_mode, "unknown"),
         }
 
+    def diagnostics_kfold(self, k=5, seed=0):
+        """Exact k-fold CV at the current hyperparameters — no refits. FAST.
+
+        Uses the block leave-one-out identity on the cached kernel inverse:
+        one O(N^3) inverse plus k small Choleskys of size N/k. ``k`` is
+        clamped to ``[2, N]``; ``k = N`` reproduces :meth:`diagnostics`
+        exactly. The fold assignment is a seeded shuffle, so results are
+        deterministic for a given ``seed``. ``nlpd`` uses per-point marginal
+        variances (comparable across k and to ``loo_nlpd``); ``nlpd_joint``
+        scores each fold under its full joint Gaussian (per-point average) —
+        the two coincide at ``k = N``.
+        """
+        res = _c.gp_kfold_diagnostics(self._ptr, c_int(int(k)),
+                                      ctypes.c_uint(int(seed)))
+        return {
+            "rmse": res.rmse,
+            "r2": res.r2,
+            "nlpd": res.nlpd,
+            "nlpd_joint": res.nlpd_joint,
+            "coverage95": res.coverage95,
+            "max_error": res.max_error,
+            "k": res.k,
+            "n": res.n,
+        }
+
     def neg_lml(self, theta):
         theta = np.ascontiguousarray(theta, dtype=np.float64)
         return _c.gp_neg_lml(self._ptr, _ptr(theta))
@@ -438,6 +550,18 @@ class GP:
         theta = np.ascontiguousarray(theta, dtype=np.float64)
         grad = np.empty(len(theta), dtype=np.float64)
         val = _c.gp_neg_lml_grad(self._ptr, _ptr(theta), _ptr(grad))
+        return val, grad
+
+    def neg_lpl(self, theta):
+        """Negative LOO pseudo-likelihood (with theta priors) at ``theta``."""
+        theta = np.ascontiguousarray(theta, dtype=np.float64)
+        return _c.gp_neg_lpl(self._ptr, _ptr(theta))
+
+    def neg_lpl_grad(self, theta):
+        """Value and analytic gradient (R&W eq. 5.13) of the negative LPL."""
+        theta = np.ascontiguousarray(theta, dtype=np.float64)
+        grad = np.empty(len(theta), dtype=np.float64)
+        val = _c.gp_neg_lpl_grad(self._ptr, _ptr(theta), _ptr(grad))
         return val, grad
 
     @property

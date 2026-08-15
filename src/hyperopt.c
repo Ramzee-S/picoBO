@@ -100,7 +100,9 @@ double hyperopt_lbfgsb(gp_model_t* model, double* theta,
 
         if (strncmp(task, "FG", 2) == 0) {
             /* L-BFGS-B requests function and gradient evaluation */
-            if (model->use_cg && model->N >= 300)
+            if (model->fit_objective == GP_OBJ_LOO)
+                f = compute_lpl_and_grad(model, theta, g);
+            else if (model->use_cg && model->N >= 300)
                 f = compute_lml_and_grad_cg(model, theta, g);
             else
                 f = compute_lml_and_grad(model, theta, g);
@@ -123,7 +125,9 @@ double hyperopt_lbfgsb(gp_model_t* model, double* theta,
     }
 
     /* Ensure final f corresponds to the returned theta */
-    f = compute_lml(model, theta);
+    f = (model->fit_objective == GP_OBJ_LOO)
+        ? compute_lpl(model, theta)
+        : compute_lml(model, theta);
 
     /* ── Cleanup ─────────────────────────────────────────────────── */
     free(nbd);
@@ -147,7 +151,10 @@ double hyperopt_lbfgsb(gp_model_t* model, double* theta,
  *   Restarts 1..n_restarts-1: random starting points within bounds
  *
  * On exit: model->theta is set to the best theta found.
- * Returns: best (lowest) negative LML.
+ * Returns: best (lowest) selection score — the objective value (negative
+ * LML, or negative LPL under GP_OBJ_LOO), or the LOO NLPD under
+ * GP_SELECT_LOO. Callers comparing across invocations (e.g. the noise
+ * grid) therefore select on the same criterion automatically.
  */
 double hyperopt_multi_restart(gp_model_t* model, int n_restarts,
                               int max_iter)
@@ -196,6 +203,15 @@ double hyperopt_multi_restart(gp_model_t* model, int n_restarts,
         }
 
         double f = hyperopt_lbfgsb(model, try_theta, max_iter, factr, pgtol);
+
+        /* Selection score: by default the objective value; with
+         * GP_SELECT_LOO the restart is scored by its LOO NLPD instead
+         * (one extra Cholesky + dpotri; skipped when the objective is
+         * already the LOO pseudo-likelihood). */
+        if (model->restart_selection == GP_SELECT_LOO
+            && model->fit_objective != GP_OBJ_LOO
+            && f < 1e19)
+            f = compute_lpl(model, try_theta);
 
         if (f < best_f) {
             best_f = f;

@@ -217,6 +217,89 @@ grad_matern32(const gp_model_t* restrict model,
 /* Public entry point.                                                      */
 /* ----------------------------------------------------------------------- */
 
+/* ── Materialized per-parameter derivative matrices ────────────────────
+ * The trace-contracted kernel_grad above is all the LML gradient needs;
+ * the LOO pseudo-likelihood gradient (pseudo_lik.c) instead needs each
+ * dK/d(log ls_p) as an explicit matrix. All three kernels factor as
+ *
+ *   dK/d(log ls_p)[i,j] = base[i,j] * c_p[i,j],
+ *   c_p[i,j] = sum_{d in group p} (x_id - x_jd)^2 / ls_d^2,
+ *
+ * so we build the radial prefactor `base` once per theta evaluation and
+ * then fill each G_p with one O(N^2 |group p|) sweep.
+ */
+
+void
+kernel_grad_base(const gp_model_t* model,
+                 const double* X, int N, int lda_X,
+                 const double* K, int ldk,
+                 double* base_out, int ldb)
+{
+    const int D = model->D;
+    const double* restrict inv_ls2 = model->inv_ls2;
+    const double sv = model->signal_var;
+
+    if (model->kernel == GP_KERNEL_RBF) {
+        /* dK/d(log ls_p) = K * c_p */
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < N; i++)
+                base_out[i + (size_t)j * ldb] = K[i + (size_t)j * ldk];
+        return;
+    }
+
+    for (int j = 0; j < N; j++) {
+        for (int i = j; i < N; i++) {
+            double r2 = 0.0;
+            for (int d = 0; d < D; d++) {
+                double diff = X[i + (size_t)d * lda_X] - X[j + (size_t)d * lda_X];
+                r2 += diff * diff * inv_ls2[d];
+            }
+            double r = sqrt(r2);
+            double v;
+            if (model->kernel == GP_KERNEL_MATERN_52) {
+                double s5r = SQRT5 * r;
+                v = sv * (5.0 / 3.0) * (1.0 + s5r) * exp(-s5r);
+            } else {  /* GP_KERNEL_MATERN_32 */
+                v = 3.0 * sv * exp(-SQRT3 * r);
+            }
+            base_out[i + (size_t)j * ldb] = v;
+            base_out[j + (size_t)i * ldb] = v;
+        }
+    }
+}
+
+void
+kernel_grad_matrix_ls(const gp_model_t* model,
+                      const double* X, int N, int lda_X,
+                      const double* base, int ldb,
+                      int p, double* G_out, int ldg)
+{
+    const int D = model->D;
+    const double* restrict inv_ls2 = model->inv_ls2;
+
+    /* Dimensions belonging to theta bucket p */
+    int dims[PICOBO_MAX_DIM];
+    int n_dims = 0;
+    for (int d = 0; d < D; d++)
+        if (dim_to_theta(model, d) == p)
+            dims[n_dims++] = d;
+
+    for (int j = 0; j < N; j++) {
+        G_out[j + (size_t)j * ldg] = 0.0;  /* c_p = 0 on the diagonal */
+        for (int i = j + 1; i < N; i++) {
+            double c = 0.0;
+            for (int t = 0; t < n_dims; t++) {
+                const int d = dims[t];
+                double diff = X[i + (size_t)d * lda_X] - X[j + (size_t)d * lda_X];
+                c += diff * diff * inv_ls2[d];
+            }
+            double v = base[i + (size_t)j * ldb] * c;
+            G_out[i + (size_t)j * ldg] = v;
+            G_out[j + (size_t)i * ldg] = v;
+        }
+    }
+}
+
 void
 kernel_grad(const gp_model_t* model,
             const double* X, int N, int lda_X,

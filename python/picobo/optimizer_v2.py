@@ -80,9 +80,13 @@ class OptimizerV2:
     ard_mode : str
         ARD mode: 'isotropic', 'grouped', 'full'.
     refit_strategy : str
-        'full', 'warm', 'periodic', 'none'.
+        'full', 'warm', 'periodic', 'none', or 'adaptive' ('periodic' plus
+        early warm refits when the LOO diagnostics degrade past
+        adaptive_nlpd_delta / adaptive_cov_delta; monitoring costs one
+        O(N^3) diagnostic per tell — FAST at loop sizes).
     refit_interval : int
-        Refit every K updates (for 'periodic' strategy).
+        Refit every K updates (for 'periodic'; the fallback ceiling for
+        'adaptive').
     n_restarts : int
         Number of random restarts for full hyperopt.
     n_sobol_candidates : int
@@ -113,6 +117,27 @@ class OptimizerV2:
         try ``"pessimistic"`` when batch diversity matters.
     batch_kappa : float
         Pessimism coefficient for ``batch_liar="pessimistic"`` (default 1.0).
+    fit_objective : str
+        Hyperparameter fitting objective: 'lml' (default, FAST — the
+        benchmarked fast path) or 'loo' (LOO pseudo-likelihood — more
+        robust under kernel misspecification; **SLOW with the default
+        ard_mode='full'** — one N x N gemm per dimension per gradient
+        evaluation; near-LML cost only with isotropic/grouped ARD).
+    select_by : str
+        Multi-restart winner criterion: 'nlml' (default, objective value)
+        or 'loo' (lowest LOO NLPD at one extra O(N^3) inverse per restart).
+        FAST; safe inside the BO loop.
+    warm_restarts : int
+        Restarts for warm refits ('warm'/'periodic' strategies). Default 1
+        (pure warm start, unchanged behavior); values > 1 add random escape
+        restarts so theta cannot stay trapped in a stale local optimum.
+        FAST (~×n on the warm refits only).
+    adaptive_nlpd_delta : float
+        For refit_strategy='adaptive': early refit when loo_nlpd worsens
+        by more than this since the last refit (default 0.2).
+    adaptive_cov_delta : float
+        For refit_strategy='adaptive': early refit when loo_coverage95
+        drops by more than this since the last refit (default 0.15).
     seed : int or None
         Seed salt for the stochastic batch strategies (ts / ts_joint /
         ts_rff / lp / qei). Per-call seeds are derived from this salt plus a
@@ -130,20 +155,34 @@ class OptimizerV2:
                  max_local_iters=20,
                  optimize_noise=True, noise_reopt_interval=10,
                  y_standardize=True,
-                 batch_liar="kb", batch_kappa=1.0, seed=None):
+                 batch_liar="kb", batch_kappa=1.0,
+                 fit_objective="lml", select_by="nlml", warm_restarts=1,
+                 adaptive_nlpd_delta=0.2, adaptive_cov_delta=0.15,
+                 seed=None):
         # When optimize_noise=True, use joint L-BFGS noise learning
         # instead of the legacy alternating grid search.
         self._gp = GP(n_dim, kernel=kernel, noise=noise,
                           ard_mode=ard_mode,
                           learn_noise=optimize_noise)
+        if fit_objective != "lml":
+            self._gp.set_fit_objective(fit_objective)
+        if select_by != "nlml":
+            self._gp.set_restart_selection(select_by)
         self._n_dim = n_dim
         self._kernel = kernel
         self._n_restarts = n_restarts
+        self._warm_restarts = warm_restarts
         self._strategy = refit_strategy
         self._refit_interval = refit_interval
         self._updates = 0
         self._X = None
         self._y = None
+
+        # Adaptive refit state (refit_strategy="adaptive")
+        self._adapt_nlpd_delta = adaptive_nlpd_delta
+        self._adapt_cov_delta = adaptive_cov_delta
+        self._since_refit = 0
+        self._adapt_ref = None
 
         # C-level acquisition optimization parameters
         self._n_sobol_candidates = n_sobol_candidates
@@ -220,6 +259,30 @@ class OptimizerV2:
 
         self._updates = 0
         self._noise_reopt_counter = 0
+        self._since_refit = 0
+        self._adapt_ref = None
+
+    def _adaptive_should_refit(self):
+        """Adaptive strategy: refit at the periodic ceiling, or early when
+        the LOO diagnostics degraded past the thresholds since the last
+        refit. Costs one O(N^3) diagnostic per call."""
+        if self._since_refit >= self._refit_interval:
+            return True
+        d = self._gp.diagnostics()
+        if d["n_theta"] == 0:
+            return False
+        if self._adapt_ref is None:
+            self._adapt_ref = (d["loo_nlpd"], d["loo_coverage95"])
+            return False
+        ref_nlpd, ref_cov = self._adapt_ref
+        return (d["loo_nlpd"] - ref_nlpd > self._adapt_nlpd_delta
+                or ref_cov - d["loo_coverage95"] > self._adapt_cov_delta)
+
+    def _adaptive_refit(self):
+        self._gp.fit_warm(self._X, self._transform_y(self._y),
+                          n_restarts=self._warm_restarts)
+        self._since_refit = 0
+        self._adapt_ref = None
 
     def tell_one(self, x_new, y_new):
         """Add one observation with auto refit + periodic noise re-optimization."""
@@ -242,13 +305,20 @@ class OptimizerV2:
             self._gp.fit(self._X, self._transform_y(self._y),
                          n_restarts=self._n_restarts)
         elif self._strategy == "warm":
-            self._gp.fit_warm(self._X, self._transform_y(self._y))
+            self._gp.fit_warm(self._X, self._transform_y(self._y),
+                              n_restarts=self._warm_restarts)
         elif self._strategy == "periodic":
             if self._updates % self._refit_interval == 0:
-                self._gp.fit_warm(self._X, self._transform_y(self._y))
+                self._gp.fit_warm(self._X, self._transform_y(self._y),
+                              n_restarts=self._warm_restarts)
             else:
                 # Incremental rank-1 update reuses the stored transform params.
                 self._gp.update(x_new, self._transform_y_single(y_new))
+        elif self._strategy == "adaptive":
+            self._gp.update(x_new, self._transform_y_single(y_new))
+            self._since_refit += 1
+            if self._adaptive_should_refit():
+                self._adaptive_refit()
         else:  # none
             self._gp.update(x_new, self._transform_y_single(y_new))
 
@@ -287,15 +357,23 @@ class OptimizerV2:
             self._gp.fit(self._X, self._transform_y(self._y),
                          n_restarts=self._n_restarts)
         elif self._strategy == "warm":
-            self._gp.fit_warm(self._X, self._transform_y(self._y))
+            self._gp.fit_warm(self._X, self._transform_y(self._y),
+                              n_restarts=self._warm_restarts)
         elif self._strategy == "periodic":
             crossed = (self._updates // self._refit_interval) \
                     > (prev // self._refit_interval)
             if crossed:
-                self._gp.fit_warm(self._X, self._transform_y(self._y))
+                self._gp.fit_warm(self._X, self._transform_y(self._y),
+                              n_restarts=self._warm_restarts)
             else:
                 y_t = np.array([self._transform_y_single(v) for v in y_new])
                 self._gp.update_batch(X_new, y_t)
+        elif self._strategy == "adaptive":
+            y_t = np.array([self._transform_y_single(v) for v in y_new])
+            self._gp.update_batch(X_new, y_t)
+            self._since_refit += q
+            if self._adaptive_should_refit():
+                self._adaptive_refit()
         else:  # none
             y_t = np.array([self._transform_y_single(v) for v in y_new])
             self._gp.update_batch(X_new, y_t)
@@ -306,6 +384,8 @@ class OptimizerV2:
             nr = n_restarts if n_restarts is not None else self._n_restarts
             self._gp.fit(self._X, self._transform_y(self._y), n_restarts=nr)
             self._updates = 0
+            self._since_refit = 0
+            self._adapt_ref = None
 
     # ── Prediction ───────────────────────────────────────────────
 

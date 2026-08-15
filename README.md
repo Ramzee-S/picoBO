@@ -7,7 +7,11 @@
 ![Status](https://img.shields.io/badge/status-work--in--progress-orange.svg)
 
 picoBO aims to enable high-performing, *fast* Bayesian Optimization (BO) for
-optimization problems with **small evaluation budgets** (roughly **N < 500**).
+optimization problems with **small evaluation budgets** (roughly **N < 500**)
+and **low input dimensions**: the supported range is **D ≤ 50** (hard limit),
+and a warning is emitted from **D ≥ 20**, where GP surrogate quality at small
+budgets starts to degrade (consider `ard_mode="isotropic"` or `"grouped"`
+there).
 
 Many popular BO packages (e.g. BoTorch, HEBO) are designed for *expensive*
 optimization problems, where the cost of each function evaluation dominates the
@@ -213,6 +217,71 @@ Cholesky extension; `picobo.seed_rng(s)` makes fits bit-reproducible. For
 coherent posterior *sample paths* (pathwise Thompson sampling), see
 `picobo.PathwiseSampler`.
 
+### Cross-validation: diagnostics, fitting, and selection
+
+Beyond the analytic LOO diagnostics above, picoBO has opt-in CV features
+(also available on `Optimizer`/`OptimizerV2`/`minimize` via the
+constructor). **The defaults are the fast path — none of these are active
+unless you turn them on.** Each option below is tagged **FAST** (fine inside
+the speed-critical BO loop) or **SLOW** (intended for offline model
+fitting/analysis, not for fast BO runs):
+
+| Option | Speed | Cost | When to use |
+|--------|-------|------|-------------|
+| `diagnostics_kfold(k, seed)` | **FAST** | one cached O(N³) inverse + k tiny Choleskys, no refits | model checking, kernel/ARD comparison, reporting |
+| `select_by="loo"` | **FAST** | one extra O(N³) inverse per restart | robustness to kernel misspecification, fine in the BO loop |
+| `warm_restarts=n` | **FAST** | multiplies warm-refit cost by ~n (still ms at loop sizes) | escape stale hyperparameter optima in long runs |
+| `refit_strategy="adaptive"` | **FAST** | one O(N³) diagnostic per tell (sub-ms at N≈100, ~10 ms at N≈500) | early refits when the surrogate degrades, periodic ceiling otherwise |
+| `fit_auto(X, y, ...)` | **FAST** | one ordinary fit + one O(N³) inverse per candidate | kernel/ARD-mode selection by LOO/k-fold NLPD |
+| `fit_objective="loo"` + isotropic/grouped ARD | **FAST** | ≈ LML cost (1 gemm per grad eval) | misspecified kernels at near-zero extra cost |
+| `fit_objective="loo"` + **full ARD** | **SLOW** | one N×N gemm **per dimension** per gradient eval (~1.5–4× LML per fit, growing with D·N³) | offline "fit one good GP", not fast BO loops |
+
+For scale: a full default BO run (`minimize`, d=5, budget=100, all fits
+included) takes ~1–3 s; with `select_by="loo"` or `warm_restarts=2` it stays
+in that range. A single offline `fit_objective="loo"` full-ARD fit at
+N=400, d=20 takes ~25 s — that mode is deliberate slow-and-careful fitting.
+
+```python
+# FAST — exact k-fold CV at the current hyperparameters, no refits
+# (block leave-one-out identity on the cached kernel inverse).
+kf = gp.diagnostics_kfold(k=5, seed=0)
+# kf["rmse"], kf["nlpd"] (per-point marginal), kf["nlpd_joint"] (joint fold
+# density), kf["coverage95"], ... — k=N reproduces gp.diagnostics() exactly.
+
+# FAST — keep the LML optimization (analytic gradients) but pick the
+# multi-restart winner by LOO NLPD: cheap CV robustness, BO-loop safe.
+gp.set_restart_selection("loo")  # default: "nlml"
+
+# SLOW with full ARD (default ard_mode) — LOO pseudo-likelihood as the
+# fitting objective (R&W 5.4.2), more robust when the kernel is
+# misspecified. Near-LML cost ONLY with ard_mode="isotropic"/"grouped";
+# with full ARD the gradient costs one N x N gemm per dimension.
+gp.set_fit_objective("loo")      # default: "lml"
+
+# FAST — cross-model selection: fit every (kernel, ard_mode) candidate on
+# LML (analytic gradients) and keep the one with the best LOO NLPD.
+# Cost = one ordinary fit + one O(N^3) inverse per candidate.
+from picobo import fit_auto
+gp, report = fit_auto(X, y)   # kernels x {isotropic, full}, criterion="loo"
+# report: per-candidate scores sorted best-first (criterion also "kfold"/"lml")
+```
+
+**Hyperpriors compose with both objectives** (MAP fitting, FAST — priors add
+O(n_theta) terms only): setting a prior (`theta_prior="dsp"` on
+`Optimizer`/`minimize`, or `gp.set_dsp_prior(sigma)` / `gp.set_prior(mean,
+var)` on a raw `GP`) turns `fit_objective="lml"` into MAP type-II ML and
+`fit_objective="loo"` into MAP-regularized LOO — there is no separate "MAP"
+objective to select. `gp.clear_prior()` returns to pure ML/LOO fitting; with
+`optimize_noise`/`learn_noise` the noise entry always keeps its built-in
+LogNormal prior.
+
+Notes: the `"loo"` objective always uses the Cholesky path (`set_use_cg` is
+ignored while it is active), and warm refits can be given escape restarts via
+`gp.fit_warm(X, y, n_restarts=3)` (explicit refits) or
+`gp.set_warm_restarts(3)` (the automatic `'warm'`/`'periodic'` refit policy
+after `update`), so a long warm-refit sequence cannot stay trapped in a stale
+hyperparameter optimum.
+
 ## Batched use
 
 picoBO is built to run **many GPs / many optimizations at once** efficiently
@@ -230,6 +299,7 @@ unconstrained use.
 | `picobo.Optimizer` | Full-control BO loop | Ask/tell, quality enhancements (recommended); batch via `kb`/`ts_rff` |
 | `picobo.OptimizerV2` | Simpler BO loop | Matérn 5/2, pure EI, no transforms; full batch-strategy menu |
 | `picobo.GP` | Raw GP | Custom pipelines, fitting/prediction only |
+| `picobo.fit_auto()` | Cross-model selection | Fit kernel/ARD candidates, keep the best by LOO/k-fold NLPD |
 | `picobo.PathwiseSampler` | Posterior sample paths | Pathwise (RFF) Thompson sampling, custom batch/async schemes |
 
 ## Configuration reference
@@ -240,21 +310,30 @@ unconstrained use.
 |-----------|---------|-------------|
 | `kernel` | `"matern52"` | `'rbf'`, `'matern32'`, `'matern52'` |
 | `noise` | `1e-4` | Initial observation-noise variance |
-| `refit_strategy` | `"periodic"` | `'full'`, `'warm'`, `'periodic'`, `'none'` |
-| `refit_interval` | `5` | Refit every K-th update (for `'periodic'`) |
+| `refit_strategy` | `"periodic"` | `'full'`, `'warm'`, `'periodic'`, `'none'`, `'adaptive'` (periodic + early refits on LOO-diagnostic degradation — FAST at loop sizes) |
+| `refit_interval` | `5` | Refit every K-th update (for `'periodic'`; fallback ceiling for `'adaptive'`) |
 | `n_restarts` | `3` | L-BFGS restarts for hyperparameter optimization |
 | `optimize_noise` | `True` | Jointly learn noise variance via L-BFGS |
 | `power_transform` | `True` | Yeo-Johnson power transform on targets |
 | `y_standardize` | `True` | Zero-mean, unit-variance target standardization |
 | `acq_strategy` | `"ei_ts"` | `'ei'`, `'lcb'`, `'ei_lcb'`, `'ei_lcb_adaptive'`, `'ts'`, `'ei_ts'`, `'portfolio'` |
+| `fit_objective` | `"lml"` | `'lml'` (default, FAST) or `'loo'` (LOO pseudo-likelihood; robust under kernel misspecification — **SLOW with full ARD**, near-LML cost only with isotropic/grouped ARD) |
+| `select_by` | `"nlml"` | `'nlml'` (default) or `'loo'` (pick the multi-restart winner by LOO NLPD — FAST, BO-loop safe) |
+| `warm_restarts` | `1` | Restarts for warm refits; `> 1` adds random escape restarts (FAST, ~×n on warm refits only) |
+| `theta_prior` | `"none"` | `'none'` or `'dsp'` (dimension-scaled lengthscale prior → MAP fitting; composes with either `fit_objective` — FAST) |
+| `dsp_sigma` | `1.0` | Prior std (log-space) for `theta_prior='dsp'`; smaller = stronger regularization |
 | `seed` | `None` | Seed salt for stochastic sampling (TS acquisition, batch strategies) |
 
 **Refit strategies** trade speed for accuracy. `"periodic"` (the default) does an
 O(N²) rank-1 update each step and a warm hyperparameter refit every K-th
 update — the best speed/quality balance for small budgets. `"none"` is fastest
 (rank-1 only); `"full"` is most accurate (full multi-restart refit every step).
-`tell_batch` advances the counter by the batch size and refits at most once per
-batch.
+`"adaptive"` is `"periodic"` plus *early* warm refits whenever the LOO
+diagnostics degrade past thresholds (`adaptive_nlpd_delta`,
+`adaptive_cov_delta`) since the last refit — monitoring costs one O(N³)
+diagnostic per step (sub-ms at N≈100, ~10 ms at N≈500), so it is FAST at
+loop sizes. `tell_batch` advances the counter by the batch size and refits at
+most once per batch.
 
 ## How it works
 
