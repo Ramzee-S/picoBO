@@ -9,7 +9,7 @@ authors:
   - family-names: Sala
     given-names: R.
     affiliation: Libre-Labs.org
-version: 0.4.0.6
+version: 0.4.0.7
 license: MIT
 repository-code: "https://github.com/Ramzee-S/picoBO"
 url: "https://github.com/Ramzee-S/picoBO"
