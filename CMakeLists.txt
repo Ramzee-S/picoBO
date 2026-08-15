@@ -146,6 +146,7 @@ set(PICOBO_SOURCES
     src/noise_opt.c
     src/loo.c
     src/utils.c
+    src/threads.c
 )
 
 # L-BFGS-B: use Fortran if available, else C fallback

@@ -63,6 +63,10 @@ result = minimize(
 print(f"Best: y={result['best_y']:.6f} at x={result['best_x']}")
 ```
 
+Just want a **fast GP regressor** (no BO loop)? Jump to
+[Raw Gaussian process — `GP`](#raw-gaussian-process--gp-picobo-as-a-fast-standalone-regressor):
+`fit_adaptive` → `predict` → `diagnostics()` (analytic O(N) LOO — no refit loop).
+
 More runnable examples in [`examples/`](examples/): one-line `minimize`, the
 ask/tell loop, the low-level GP, and noisy objectives.
 
@@ -159,6 +163,20 @@ export PYTHONPATH="$PWD/python:$PYTHONPATH"
 
 ## Usage
 
+**Which path are you on?** picoBO serves two audiences; pick your entry point and
+thread setting:
+
+| You want to… | Use | BLAS threads |
+|---|---|---|
+| **Optimize** a function (Bayesian optimization) | `minimize()` / `Optimizer` | default (auto) — leave it |
+| **Fit / validate a GP** (regression, no BO) | `GP.fit_adaptive` → `predict` → `diagnostics()` | default (auto) — leave it |
+| Run **many BO loops or GP fits in parallel** (one per process, e.g. benchmarking) | processes, one seed each | set **`PICOBO_NUM_THREADS=1`** per process |
+
+The default thread policy (2–4, size-aware) is tuned for a **single** BO loop or
+GP fit. Running N of them at once oversubscribes the cores, so give each worker
+`PICOBO_NUM_THREADS=1` (see [BLAS threads](#blas-threads)). picoBO is not
+thread-safe *within* a process — always parallelize with processes.
+
 ### One-line BO — `minimize()`
 
 ```python
@@ -251,27 +269,53 @@ Notes for batch use:
   across runs by process — a full 200-evaluation 4-D run then costs well under
   a second of BO overhead.
 
-### Raw Gaussian process — `GP`
+### Raw Gaussian process — `GP` (picoBO as a fast standalone regressor)
+
+picoBO is a fast GP **regressor** in its own right — you don't need the BO loop.
+Fit it, predict, and validate the fit **without a refit-per-point loop**:
 
 ```python
 from picobo import GP
 import numpy as np
 
-gp = GP(n_dim=5, kernel="matern52", noise=1e-6)
 X = np.random.rand(100, 5); y = np.sum((X - 0.5) ** 2, axis=1)
-gp.fit(X, y, n_restarts=3)
 
-mean, std = gp.predict(X[:10])          # posterior
-gp.update(np.random.rand(5), 0.1)       # rank-1 incremental update, O(N^2)
-mean, cov = gp.predict_full_cov(X[:10]) # joint posterior (full covariance)
-print("LOO R^2 =", gp.diagnostics()["loo_r2"])
+gp = GP(n_dim=5, kernel="matern52")   # rbf | matern32 | matern52
+gp.fit_adaptive(X, y)                 # fit hyperparameters (auto restart schedule)
+
+mean, std = gp.predict(X[:10])        # posterior mean & std
+
+# Model validation — ANALYTIC leave-one-out, O(N), NO refits:
+d = gp.diagnostics()
+print(d["loo_r2"], d["loo_rmse"], d["loo_nlpd"], d["loo_coverage95"])
+kf = gp.diagnostics_kfold(k=5)        # exact k-fold CV, also refit-free
 ```
 
-Set `learn_noise=True` to jointly learn the observation noise on noisy
-problems. `gp.update_batch(X_new, y_new)` adds several points via one block
-Cholesky extension; `picobo.seed_rng(s)` makes fits bit-reproducible. For
-coherent posterior *sample paths* (pathwise Thompson sampling), see
-`picobo.PathwiseSampler`.
+> **Don't hand-roll LOO.** Writing your own leave-one-out or k-fold loop that
+> **refits** the GP for each held-out point is the single most common way to make
+> picoBO look slow — it costs roughly **N× more** than it should (hundreds of
+> cold fits vs. one). `gp.diagnostics()` returns exact LOO from the cached
+> Cholesky in O(N); `gp.diagnostics_kfold(k)` does exact k-fold the same way.
+> Reach for these whenever you're asking "how good is this fit?".
+
+**`fit_adaptive` vs `fit`.** `fit_adaptive(X, y)` uses a full multi-restart
+hyperparameter search at small N and automatically drops to fewer restarts as N
+grows (1 restart at N≈170, 0 at N≥300) — the likelihood landscape is
+well-behaved with more data, so quality is preserved while large-N fits stay
+cheap. Prefer it unless you want to pin the restart count yourself with
+`gp.fit(X, y, n_restarts=3)`.
+
+**Noise & kernel.** The default nugget `noise=1e-6` suits (near-)deterministic
+targets such as simulators. For genuinely **noisy** data set `learn_noise=True`
+(jointly learn the noise) or pass `noise≈`(measured variance) — a near-zero
+nugget on noisy targets invites over/under-fitting. The default kernel is `rbf`
+(very smooth); use `matern52` (or `matern32`) for rough or physical responses.
+
+Incremental / advanced: `gp.update(x, y)` is a rank-1 Cholesky update (O(N²));
+`gp.update_batch(X_new, y_new)` extends by several points via one block Cholesky;
+`gp.predict_full_cov(X)` returns the joint posterior covariance;
+`picobo.seed_rng(s)` makes fits bit-reproducible; `picobo.PathwiseSampler` gives
+coherent posterior *sample paths* (pathwise Thompson sampling).
 
 ### Cross-validation: diagnostics, fitting, and selection
 
@@ -419,6 +463,75 @@ Full BO loops on an Intel Xeon, single CPU core, sphere D=5:
 | 60  | 0.5s | 14s  | 85s  | 28× | 170× |
 | 120 | 1.7s | 83s  | 171s | 49× | 100× |
 | 200 | 4.0s | 51s  | --   | 13× | --   |
+
+(The table is single-core; the default thread policy below makes a single loop
+somewhat faster than these numbers.)
+
+### BLAS threads
+
+picoBO's heavy linear algebra (Cholesky factorizations, matrix products) runs in
+OpenBLAS, which by default spreads each operation across (nearly) all cores of
+the machine. For picoBO's target regime — small evaluation budgets, `N < ~500` —
+that is a **pessimization**: the matrices are small enough that thread
+launch/synchronization overhead outweighs the parallel work, so a fit on a
+64-core server can be *slower* than on a laptop, and it monopolizes a machine
+that is often shared with the simulations being optimized.
+
+**By default picoBO therefore picks a small, size-aware thread count** for its
+own BLAS, chosen from the training-set size `N` at each fit:
+
+| N (training points) | BLAS threads |
+|---------------------|-------------:|
+| `N < 128`           | 2            |
+| `N >= 128`          | 4 (hard cap) |
+
+The cap of 4 is a small constant, deliberately **not** scaled to the core count.
+Across machines from 14 to 104 cores the single-process speed knee sits at ~4
+threads for the whole target range (`N < ~500`): going 1 → 2 → 4 threads is a
+clear win, while 4 → 16 is flat and eventually *regresses* once threads exceed
+useful parallelism. Using every core is consistently the **slowest** option.
+
+This only controls picoBO's own linked OpenBLAS — numpy and scipy bundle their
+own separate BLAS libraries and are unaffected.
+
+**Overriding it.** Precedence, highest first:
+
+```bash
+# Pin picoBO's BLAS to a fixed thread count (integer), or "auto" for the policy:
+export PICOBO_NUM_THREADS=8      # e.g. a big idle machine, large N, want max single-run speed
+export PICOBO_NUM_THREADS=1      # force single-threaded
+export PICOBO_NUM_THREADS=auto   # the size-aware default (same as unset)
+
+# If PICOBO_NUM_THREADS is unset, an explicit OpenBLAS/OMP setting is respected
+# and left untouched:
+export OPENBLAS_NUM_THREADS=2
+```
+
+or at runtime:
+
+```python
+import picobo
+picobo.set_blas_threads(1)        # pin 1 thread
+picobo.set_blas_threads("auto")   # re-enable the size-aware policy
+picobo.get_blas_threads()
+# -> {'mode': 'auto', 'current': 2, 'fixed': None, 'controllable': True,
+#     'cpu_count': 104, 'policy': 'N<128:2, else 4 (capped to cpu_count)'}
+```
+
+**Running many BO loops in parallel (benchmarking).** This is the opposite
+regime: with one loop per process, BLAS threads from different processes contend
+for the same cores, and total throughput is highest at **1 thread per process**
+— measured ~4–6× faster than 4 threads/process at full core utilization. Set one
+thread per worker:
+
+```bash
+PICOBO_NUM_THREADS=1 python run_one_benchmark.py    # in each worker process
+```
+
+picoBO's per-process default (2–4 threads) will oversubscribe in that setup;
+because a process cannot see its siblings, the single-thread choice is left to
+you. picoBO is not thread-safe within a process, so always parallelize with
+**processes**, one seed per fresh process.
 
 ## Citing picoBO
 

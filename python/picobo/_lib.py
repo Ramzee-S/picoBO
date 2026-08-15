@@ -165,6 +165,17 @@ _lib.gp_recompute.argtypes = [c_void_p]
 _lib.gp_seed_rng.restype = None
 _lib.gp_seed_rng.argtypes = [ctypes.c_uint]
 
+# ── BLAS thread control (optional; present in builds >= 0.4.0.6) ───
+# Guarded because an older libpicobo.so on a user's machine may not export
+# these; the Python layer falls back to probing the BLAS directly.
+if hasattr(_lib, "picobo_set_blas_threads"):
+    _lib.picobo_set_blas_threads.restype = c_int
+    _lib.picobo_set_blas_threads.argtypes = [c_int]
+    _lib.picobo_get_blas_threads.restype = c_int
+    _lib.picobo_get_blas_threads.argtypes = []
+    _lib.picobo_can_control_blas_threads.restype = c_int
+    _lib.picobo_can_control_blas_threads.argtypes = []
+
 _lib.gp_truncate.restype = c_int
 _lib.gp_truncate.argtypes = [c_void_p, c_int]
 

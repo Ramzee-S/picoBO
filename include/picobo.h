@@ -183,6 +183,15 @@ double gp_update_batch(gp_model_t* model,
  * consecutive fits consume successive draws from the shared stream. */
 void gp_seed_rng(unsigned int seed);
 
+/* BLAS thread control (see src/threads.c). picoBO's target regime (small N)
+ * usually runs fastest with a small BLAS thread count; the Python layer uses
+ * these to apply a size-aware default instead of letting OpenBLAS grab every
+ * core. Safe no-ops when linked against a BLAS whose thread count cannot be
+ * controlled at runtime. */
+int picobo_set_blas_threads(int n);
+int picobo_get_blas_threads(void);
+int picobo_can_control_blas_threads(void);
+
 void gp_recompute(gp_model_t* model);
 
 /* Roll back the active training set to its first `n` points and rebuild the

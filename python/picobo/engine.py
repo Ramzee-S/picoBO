@@ -5,6 +5,7 @@ import warnings
 
 import numpy as np
 from . import _lib
+from ._threads import apply_for_n
 
 #: Hard upper limit on the input dimension (mirrors GP_MAX_DIM in picobo.h).
 MAX_DIM = 50
@@ -230,6 +231,7 @@ class GP:
         y = np.ascontiguousarray(y, dtype=np.float64)
         N, D = X.shape
         assert D == self._n_dim, f"X has {D} dims, expected {self._n_dim}"
+        apply_for_n(N)
         lml = _c.gp_fit(self._ptr, _ptr(X), c_int(N), c_int(D),
                         _ptr(y), c_int(n_restarts))
         if lml <= self._FIT_FAIL_SENTINEL:
@@ -265,6 +267,7 @@ class GP:
         else:
             nr = 0  # single start — at large N the landscape is well-behaved
 
+        apply_for_n(N)
         return _c.gp_fit(self._ptr, _ptr(X), c_int(N), c_int(D),
                          _ptr(y), c_int(nr))
 
@@ -281,6 +284,7 @@ class GP:
         X = np.asfortranarray(X, dtype=np.float64)
         y = np.ascontiguousarray(y, dtype=np.float64)
         N, D = X.shape
+        apply_for_n(N)
         if n_restarts <= 1:
             return _c.gp_fit_warm(self._ptr, _ptr(X), c_int(N), c_int(D),
                                   _ptr(y))
