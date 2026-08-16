@@ -8,16 +8,15 @@
 
 picoBO aims to enable high-performing, *fast* Bayesian Optimization (BO) for
 optimization problems with **small evaluation budgets** (roughly **N < 500**)
-and **low input dimensions**: the supported range is **D ≤ 50** (hard limit,
-`GP_MAX_DIM` in `picobo.h`), and a warning is emitted from **D ≥ 20**, where
-GP surrogate quality at small budgets starts to degrade (consider
-`ard_mode="isotropic"` or `"grouped"` there).
+and **low-medium input dimensions**: the reccomended range is **D ≤ 25**. 
+At higher dimensions, GP surrogate quality at small budgets starts to degrade 
+(consider `ard_mode="isotropic"` or `"grouped"` there).
 
 Many popular BO packages (e.g. BoTorch, HEBO) are designed for *expensive*
 optimization problems, where the cost of each function evaluation dominates the
-overhead of GP fitting and acquisition optimization. But BO is also useful when
+overhead of GP fitting and acquisition optimization. But BO can also be useful when
 computational resources and time are limited and each function evaluation is
-cheap enough to be comparable to that overhead. In this regime the BO machinery
+cheap enough to be comparable to that overhead. In this regime the conventional BO machinery
 itself becomes the bottleneck, and an efficient implementation can dramatically
 improve the speed and throughput of the optimization.
 
