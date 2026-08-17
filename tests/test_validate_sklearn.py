@@ -8,10 +8,16 @@ Usage:
 """
 import sys
 import os
+import glob
 import time
 import numpy as np
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+# Prefer the in-tree package ONLY when it has a compiled library (a dev build via
+# `install.sh --build-only`); otherwise fall back to the installed package so this
+# script also validates a pip/wheel install. Mirrors tests/conftest.py.
+_srcdir = os.path.join(os.path.dirname(__file__), "..", "python")
+if glob.glob(os.path.join(_srcdir, "picobo", "libpicobo.*")):
+    sys.path.insert(0, _srcdir)
 
 from picobo import GP
 

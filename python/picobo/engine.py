@@ -32,6 +32,34 @@ def _ptr_int(arr):
     return arr.ctypes.data_as(c_int_p)
 
 
+def _validate_fit_xy(X, y, n_dim):
+    """Convert and validate ``(X, y)`` at the ctypes boundary for a fit call.
+
+    Returns ``(X, y, N)`` as contiguous float64 (``X`` Fortran-order,
+    ``y`` C-order). Raises ``ValueError`` on a shape mismatch or a
+    non-finite entry. The C layer takes ``N`` from ``X.shape[0]`` and
+    reads ``y`` as a bare pointer, so a shorter ``y`` would be read past
+    its end (out-of-bounds); and a NaN/Inf in ``X``/``y`` would propagate
+    silently into every prediction. Both are rejected here.
+    """
+    X = np.asfortranarray(X, dtype=np.float64)
+    y = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    if X.ndim != 2:
+        raise ValueError(f"X must be 2-D (N, n_dim); got shape {X.shape}")
+    N, D = X.shape
+    if D != n_dim:
+        raise ValueError(f"X has {D} columns, expected n_dim={n_dim}")
+    if y.shape[0] != N:
+        raise ValueError(
+            f"y has length {y.shape[0]}, expected {N} "
+            f"(one target per row of X)")
+    if not np.all(np.isfinite(X)):
+        raise ValueError("X contains non-finite values (NaN or Inf)")
+    if not np.all(np.isfinite(y)):
+        raise ValueError("y contains non-finite values (NaN or Inf)")
+    return X, y, N
+
+
 def seed_rng(seed):
     """Seed picoBO's library-global RNG (hyperopt restart draws).
 
@@ -304,10 +332,8 @@ class GP:
         float
             The log marginal likelihood at the fitted hyperparameters.
         """
-        X = np.asfortranarray(X, dtype=np.float64)
-        y = np.ascontiguousarray(y, dtype=np.float64)
-        N, D = X.shape
-        assert D == self._n_dim, f"X has {D} dims, expected {self._n_dim}"
+        X, y, N = _validate_fit_xy(X, y, self._n_dim)
+        D = self._n_dim
         if noise_var is not None:
             self.set_noise_vector(self._noise_vector_arg(noise_var, N))
         apply_for_n(N)
@@ -332,10 +358,8 @@ class GP:
         Quality is preserved because with enough data the likelihood
         landscape has fewer local optima.
         """
-        X = np.asfortranarray(X, dtype=np.float64)
-        y = np.ascontiguousarray(y, dtype=np.float64)
-        N, D = X.shape
-        assert D == self._n_dim, f"X has {D} dims, expected {self._n_dim}"
+        X, y, N = _validate_fit_xy(X, y, self._n_dim)
+        D = self._n_dim
 
         if N < 50:
             nr = max(n_restarts, 3)
@@ -361,9 +385,8 @@ class GP:
         ``noise_var`` (length N) sets fixed per-point noise as in
         :meth:`fit`. Returns the log marginal likelihood.
         """
-        X = np.asfortranarray(X, dtype=np.float64)
-        y = np.ascontiguousarray(y, dtype=np.float64)
-        N, D = X.shape
+        X, y, N = _validate_fit_xy(X, y, self._n_dim)
+        D = self._n_dim
         if noise_var is not None:
             self.set_noise_vector(self._noise_vector_arg(noise_var, N))
         apply_for_n(N)
@@ -382,6 +405,11 @@ class GP:
         Returns the updated log marginal likelihood.
         """
         x_new = np.ascontiguousarray(x_new, dtype=np.float64).ravel()
+        if x_new.size != self._n_dim:
+            raise ValueError(
+                f"x_new has {x_new.size} entries, expected n_dim={self._n_dim}")
+        if not np.isfinite(x_new).all() or not np.isfinite(float(y_new)):
+            raise ValueError("x_new / y_new contain non-finite values")
         nv = float(noise_var)
         if nv != 0.0:
             if not np.isfinite(nv) or nv < 0.0:
@@ -397,9 +425,7 @@ class GP:
         Optional ``noise_var`` (length B, opt-in) gives each new point's
         fixed per-point noise term (see :meth:`set_noise_vector`).
         """
-        X_new = np.asfortranarray(X_new, dtype=np.float64)
-        y_new = np.ascontiguousarray(y_new, dtype=np.float64)
-        B = X_new.shape[0]
+        X_new, y_new, B = _validate_fit_xy(X_new, y_new, self._n_dim)
         if noise_var is not None:
             nv = self._noise_vector_arg(noise_var, B)
             return _c.gp_update_batch_noisy(self._ptr, _ptr(X_new),

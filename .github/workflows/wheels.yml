@@ -1,10 +1,23 @@
 name: wheels
 
-# Build redistributable wheels (+ sdist). Runs on version tags, on a published
-# release, or manually. Wheels link a known-good OpenBLAS (via scipy-openblas32)
-# and are tested with the numerics self-check before upload.
+# Build redistributable wheels (+ sdist) and, on demand, publish them to
+# (Test)PyPI. Wheels link a known-good OpenBLAS (via scipy-openblas32) and are
+# tested with the numerics self-check before they are kept or uploaded.
+#
+# Publishing uses PyPI "Trusted Publishing" (OIDC) — no API tokens are stored.
+# See dev/notes/PYPI_RELEASE.md for the one-time PyPI-side setup and the exact
+# release steps. Triggers:
+#   • push tag v*          → build only (no publish; safe by default)
+#   • workflow_dispatch    → build, and publish to TestPyPI / PyPI per `publish`
+#   • release published    → build and publish to PyPI
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Where to publish the built artifacts"
+        type: choice
+        options: [none, testpypi, pypi]
+        default: none
   push:
     tags: ["v*"]
   release:
@@ -38,3 +51,45 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+
+  # ── Publish to TestPyPI (rehearsal) ────────────────────────────────────
+  # Manual only: run the workflow with publish = testpypi.
+  publish-testpypi:
+    name: publish → TestPyPI
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == 'testpypi'
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/picobo
+    permissions:
+      id-token: write            # OIDC token for Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true   # collect wheels + sdist into dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  # ── Publish to real PyPI ───────────────────────────────────────────────
+  # Fires on a published GitHub Release, or manually with publish = pypi.
+  publish-pypi:
+    name: publish → PyPI
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish == 'pypi')
+    environment:
+      name: pypi
+      url: https://pypi.org/p/picobo
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

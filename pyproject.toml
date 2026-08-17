@@ -10,7 +10,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "picobo"
-version = "0.4.0.8"
+version = "0.4.0.9"
 description = "picoBO — a small, fast C/LAPACK engine for Bayesian optimization"
 readme = "README.md"
 license = {text = "MIT"}
@@ -51,7 +51,14 @@ minimum-version = "0.10"
 wheel.packages = ["python/picobo"]
 cmake.version = ">=3.16"
 build-dir = "build/{wheel_tag}"          # out-of-source; keeps the tree clean
-sdist.exclude = ["build", "_skbuild", "wheelhouse", ".pytest_cache", "bench"]
+# Keep the source distribution to the public, code-only surface. The canonical
+# publish path builds from the allowlist-clean public repo, but this also stops
+# private dev material from leaking if an sdist is ever built in the dev tree.
+sdist.exclude = [
+    "build", "_skbuild", "wheelhouse", ".pytest_cache", "bench",
+    "dev", "scripts", "_dev_readme.md", "CHANGELOG.md",
+    "CC*.md", "*_nopyPI.md",
+]
 
 [tool.scikit-build.cmake.define]
 # Portable ISA for redistributable wheels (native tuning is non-portable).

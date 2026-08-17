@@ -54,12 +54,28 @@ done
 # Fall back to the OpenBLAS bundled with NumPy/SciPy wheels (known good).
 if [ -z "$GOOD_BLAS" ]; then
     GOOD_BLAS="$($PYTHON - <<'PY' 2>/dev/null
-import glob, os, sysconfig
+import glob, os, sysconfig, ctypes
 pats = []
 for base in {sysconfig.get_paths()["purelib"], sysconfig.get_paths()["platlib"]}:
     pats += glob.glob(os.path.join(base, "*openblas*", "lib*openblas*.so*"))
     pats += glob.glob(os.path.join(base, "*.libs", "lib*openblas*.so*"))
-print(pats[0] if pats else "")
+
+def usable(p):
+    b = os.path.basename(p).lower()
+    # Skip ILP64 builds (NumPy/SciPy >= 2.x bundle libscipy_openblas64_*):
+    # they export 64_-suffixed symbols (dgemm_64_), so linking them for the
+    # LP64 name picoBO calls yields "undefined symbol: dgemm_" at import.
+    if "64_" in b or "ilp64" in b:
+        return False
+    # Verify the candidate actually exports the LP64 Fortran symbol; this also
+    # rejects an unloadable / ABI-incompatible library up front.
+    try:
+        return hasattr(ctypes.CDLL(p), "dgemm_")
+    except OSError:
+        return False
+
+cands = [p for p in pats if usable(p)]
+print(cands[0] if cands else "")
 PY
 )"
 fi
@@ -67,8 +83,13 @@ if [ -n "$GOOD_BLAS" ] && [ -e "$GOOD_BLAS" ]; then
     BLAS_ARG="-DBLAS_LIBRARIES=$GOOD_BLAS -DLAPACK_LIBRARIES=$GOOD_BLAS"
     ok "Using OpenBLAS: $GOOD_BLAS"
 else
-    warn "No environment OpenBLAS found; letting CMake locate one."
-    warn "The import-time self-check will flag it if the linked BLAS is bad."
+    warn "No LP64 OpenBLAS exporting 'dgemm_' found; letting CMake locate one."
+    warn "Modern NumPy/SciPy wheels bundle only ILP64 ('dgemm_64_') or symbol-"
+    warn "prefixed ('scipy_dgemm_') OpenBLAS, which picoBO cannot link against."
+    warn "If import fails with 'undefined symbol: dgemm_' or a bad-BLAS error,"
+    warn "install a real LP64 OpenBLAS, e.g.:"
+    warn "  conda install -c conda-forge openblas    # or:  apt install libopenblas-dev"
+    warn "The import-time self-check will flag a linked-but-broken BLAS."
 fi
 
 ok "cmake $(cmake --version | head -1 | awk '{print $3}')"

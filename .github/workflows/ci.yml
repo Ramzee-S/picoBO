@@ -42,3 +42,11 @@ jobs:
 
       - name: Tests
         run: python -m pytest tests/ -q
+
+      # Standalone numerical cross-check against sklearn GPR (predictions, LML,
+      # gradients, LOO, updates, priors). It sys.exit()s non-zero on any
+      # mismatch, so pytest cannot collect it (see tests/conftest.py) -- run it
+      # explicitly here so the strongest correctness signal actually gates CI.
+      # Uses the installed package (the source tree has no compiled .so).
+      - name: sklearn numerical validation
+        run: python tests/test_validate_sklearn.py

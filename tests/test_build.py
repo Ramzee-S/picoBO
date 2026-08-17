@@ -57,8 +57,15 @@ class TestLibraryLoad:
 
     def test_version_string(self):
         from picobo._lib import _lib
+        from picobo import __version__
         v = _lib.gp_version()
         assert v is not None
+        # The C-side PICOBO_VERSION must track the Python package version;
+        # they drifted historically (C stuck at "0.1.0"). Keep them in sync.
+        assert v.decode() == __version__, (
+            f"gp_version()={v.decode()!r} != __version__={__version__!r}; "
+            "bump PICOBO_VERSION in src/picobo_internal.h on release."
+        )
 
     def test_all_kernels_load(self):
         from picobo import GP
@@ -495,6 +502,106 @@ class TestRobustness:
         lml = gp.fit(X, y, n_restarts=1)
         # Should not crash; LML may be bad but should be finite
         assert np.isfinite(lml)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 11. ctypes-boundary input validation
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestBoundaryValidation:
+    """The C layer takes N from X.shape[0] and reads y as a bare pointer, so
+    the Python wrapper must reject shape mismatches (out-of-bounds reads) and
+    non-finite entries (silent NaN predictions) BEFORE crossing into C.
+    """
+
+    def test_fit_rejects_short_y(self):
+        from picobo import GP
+        gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
+        X = np.random.rand(20, 2)
+        y = np.random.rand(15)              # too short -> would read past end
+        with pytest.raises(ValueError, match="y has length"):
+            gp.fit(X, y, n_restarts=1)
+
+    def test_fit_rejects_long_y(self):
+        from picobo import GP
+        gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
+        X = np.random.rand(20, 2)
+        y = np.random.rand(25)
+        with pytest.raises(ValueError, match="y has length"):
+            gp.fit(X, y, n_restarts=1)
+
+    def test_fit_rejects_wrong_n_dim(self):
+        from picobo import GP
+        gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
+        X = np.random.rand(20, 3)           # 3 cols, model is 2-D
+        y = np.random.rand(20)
+        with pytest.raises(ValueError, match="expected n_dim"):
+            gp.fit(X, y, n_restarts=1)
+
+    def test_fit_rejects_nan_in_y(self):
+        from picobo import GP
+        gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
+        X = np.random.rand(20, 2)
+        y = np.sum((X - 0.5) ** 2, axis=1)
+        y[3] = np.nan
+        with pytest.raises(ValueError, match="non-finite"):
+            gp.fit(X, y, n_restarts=1)
+
+    def test_fit_rejects_inf_in_X(self):
+        from picobo import GP
+        gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
+        X = np.random.rand(20, 2)
+        X[2, 1] = np.inf
+        y = np.random.rand(20)
+        with pytest.raises(ValueError, match="non-finite"):
+            gp.fit(X, y, n_restarts=1)
+
+    def test_fit_accepts_column_vector_y(self):
+        """A (N, 1) target column is ravelled, not rejected."""
+        from picobo import GP
+        gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
+        X = np.random.rand(20, 2)
+        y = np.sum((X - 0.5) ** 2, axis=1).reshape(-1, 1)
+        lml = gp.fit(X, y, n_restarts=1)
+        assert np.isfinite(lml)
+
+    def test_fit_warm_rejects_short_y(self):
+        from picobo import GP
+        gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
+        X = np.random.rand(20, 2)
+        y = np.sum((X - 0.5) ** 2, axis=1)
+        gp.fit(X, y, n_restarts=1)
+        with pytest.raises(ValueError, match="y has length"):
+            gp.fit_warm(X, y[:15])
+
+    def test_update_batch_rejects_mismatched_lengths(self):
+        from picobo import GP
+        gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
+        X = np.random.rand(20, 2)
+        y = np.sum((X - 0.5) ** 2, axis=1)
+        gp.fit(X, y, n_restarts=1)
+        X_new = np.random.rand(5, 2)
+        y_new = np.random.rand(3)           # mismatched
+        with pytest.raises(ValueError, match="y has length"):
+            gp.update_batch(X_new, y_new)
+
+    def test_update_rejects_wrong_dim_point(self):
+        from picobo import GP
+        gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
+        X = np.random.rand(20, 2)
+        y = np.sum((X - 0.5) ** 2, axis=1)
+        gp.fit(X, y, n_restarts=1)
+        with pytest.raises(ValueError, match="expected n_dim"):
+            gp.update(np.random.rand(3), 0.5)
+
+    def test_update_rejects_nan_target(self):
+        from picobo import GP
+        gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
+        X = np.random.rand(20, 2)
+        y = np.sum((X - 0.5) ** 2, axis=1)
+        gp.fit(X, y, n_restarts=1)
+        with pytest.raises(ValueError, match="non-finite"):
+            gp.update(np.random.rand(2), np.nan)
 
 
 # ═══════════════════════════════════════════════════════════════════════

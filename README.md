@@ -3,7 +3,8 @@
 **Lightning-fast Bayesian Optimization for small evaluation budgets.**
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![Python](https://img.shields.io/badge/Python-3.8%2B-blue.svg)
+![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)
+![Platform](https://img.shields.io/badge/platform-Linux%20x86--64-lightgrey.svg)
 ![Status](https://img.shields.io/badge/status-work--in--progress-orange.svg)
 
 picoBO aims to enable high-performing, *fast* Bayesian Optimization (BO) for
@@ -71,42 +72,28 @@ ask/tell loop, the low-level GP, and noisy objectives.
 
 ## Installation
 
-Pick whichever fits: a **prebuilt wheel** (no build tools, nothing to compile),
-a **source install** (builds the C library for you), or a **development build**
-(in-tree, for hacking on picoBO).
+> **⚠️ Platform support — Linux x86-64 only.** picoBO is currently built and
+> tested on **64-bit Linux (x86-64)** only, where the source install below is
+> the supported path. **macOS and Windows are not supported and are not a
+> current priority** — the C core is portable, but the build has not been set up
+> or validated there, so a build may or may not work. **Non-x86 CPUs (aarch64 /
+> Apple Silicon / ARM) cannot currently be built** either: the build targets the
+> `x86-64-v3` ISA (see the CPU note under *Prebuilt wheel*). Support for other
+> platforms may come later but is not promised.
 
-### Option 1 — Prebuilt wheel (recommended; no compiler needed)
+Pick whichever fits: a **source install** (the primary path — `pip` builds the C
+library for you), a **prebuilt wheel** (when one is available; no build tools
+needed), or a **development build** (in-tree, for hacking on picoBO).
 
-Self-contained wheels bundle a known-good OpenBLAS, so there is nothing to build
-and no BLAS to install. They are produced by the `wheels` CI workflow for
-CPython 3.8–3.13 on Linux x86-64.
+### Option 1 — From source with pip (recommended)
 
-```bash
-# Once published to PyPI (planned):
-pip install picobo
-```
-
-Until then, download the wheel for your Python version from the latest
-[GitHub Actions `wheels` run](https://github.com/Ramzee-S/picoBO/actions/workflows/wheels.yml)
-(or a tagged release) and install it directly:
-
-```bash
-pip install picobo-*-cp311-cp311-manylinux_2_28_x86_64.whl
-```
-
-> **CPU requirement:** the Linux wheels are compiled for `x86-64-v3` and need an
-> **AVX2-capable CPU** (Intel Haswell / AMD Excavator, ~2013 or newer). On older
-> CPUs, install from source instead (Option 2). The bundled OpenBLAS is
-> `DYNAMIC_ARCH` and picks the best kernel for your CPU at run time.
-
-### Option 2 — From source (pip)
+This is the primary, supported install path (Linux x86-64). `pip` builds the C
+library for you — via `scikit-build-core` + CMake, no separate build step — and
+pulls in a known-good OpenBLAS automatically, so there is **no system BLAS to
+install**.
 
 **Requirements:** CMake >= 3.16, a C compiler (gcc/clang), gfortran (for the
-bundled Fortran L-BFGS-B), Python >= 3.8, NumPy >= 1.20. A known-good OpenBLAS is
-pulled in automatically — **no system BLAS required** (see the OpenBLAS note).
-
-Installing from source builds the C library automatically (via
-`scikit-build-core` + CMake — no separate build step):
+bundled Fortran L-BFGS-B), Python >= 3.10, NumPy >= 1.20.
 
 ```bash
 pip install git+https://github.com/Ramzee-S/picoBO
@@ -119,6 +106,32 @@ git clone https://github.com/Ramzee-S/picoBO
 cd picoBO
 pip install .          # or: ./install.sh   (detects a good BLAS, then installs)
 ```
+
+### Option 2 — Prebuilt wheel (Linux x86-64, when available)
+
+Self-contained wheels bundle a known-good OpenBLAS, so there is nothing to
+compile. **Wheels are provided on a best-effort basis and are not guaranteed for
+every release** — the source install (Option 1) is the primary path. When built,
+they are Linux `manylinux_2_28` / x86-64 for CPython 3.10–3.13.
+
+```bash
+# If a wheel has been published to PyPI:
+pip install picobo
+```
+
+Otherwise, if a wheel run is available, download the wheel for your Python
+version from a
+[GitHub Actions `wheels` run](https://github.com/Ramzee-S/picoBO/actions/workflows/wheels.yml)
+and install it directly:
+
+```bash
+pip install picobo-*-cp311-cp311-manylinux_2_28_x86_64.whl
+```
+
+> **CPU requirement:** the Linux wheels are compiled for `x86-64-v3` and need an
+> **AVX2-capable CPU** (Intel Haswell / AMD Excavator, ~2013 or newer). On older
+> CPUs, install from source instead (Option 1). The bundled OpenBLAS is
+> `DYNAMIC_ARCH` and picks the best kernel for your CPU at run time.
 
 ### Option 3 — Development build (in-tree)
 

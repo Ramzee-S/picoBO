@@ -11,7 +11,18 @@
 /* ── Constants ─────────────────────────────────────────────────── */
 #define PICOBO_MAX_DIM     128
 #define PICOBO_MAX_GROUPS   64
-#define PICOBO_VERSION     "0.1.0"
+/* Keep in sync with python/picobo/__init__.py (checked by tests/test_build.py
+ * via gp_version()). */
+#define PICOBO_VERSION     "0.4.0.9"
+
+/* Fixed-size stack buffers throughout the C core are sized by PICOBO_MAX_DIM,
+ * while gp_create() only admits n_dim <= GP_MAX_DIM. If a future edit raised
+ * GP_MAX_DIM above PICOBO_MAX_DIM those buffers would overflow, so pin the
+ * invariant at compile time. */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(GP_MAX_DIM <= PICOBO_MAX_DIM,
+               "GP_MAX_DIM must not exceed PICOBO_MAX_DIM (stack buffer size)");
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
