@@ -115,11 +115,27 @@ if [ -n "$GOOD_BLAS" ]; then
               --config-settings=cmake.define.LAPACK_LIBRARIES=$GOOD_BLAS"
 fi
 
+# ── Architecture: pyproject pins NATIVE_ARCH=OFF, whose portable x86 target is
+#    -march=x86-64-v3. gcc rejects that on non-x86 CPUs (e.g. aarch64/Jetson), so
+#    on those we tune for the local machine with NATIVE_ARCH=ON. A source install
+#    builds for the machine it runs on anyway, so native tuning is the right call.
+ARCH="$(uname -m)"
+NATIVE_ARG=""
+PIP_NATIVE=""
+case "$ARCH" in
+    x86_64|amd64) ;;  # portable x86-64-v3 target is fine
+    *)
+        NATIVE_ARG="-DNATIVE_ARCH=ON"
+        PIP_NATIVE="--config-settings=cmake.define.NATIVE_ARCH=ON"
+        ok "Non-x86 arch ($ARCH): building with NATIVE_ARCH=ON (-march=native)"
+        ;;
+esac
+
 # ── Build-only: compile the C library in-tree for development via PYTHONPATH ──
 if [ "$1" = "--build-only" ]; then
     echo "=== Building C library (dev) ==="
     mkdir -p "$BUILD_DIR"; cd "$BUILD_DIR"
-    cmake "$SCRIPT_DIR" -DCMAKE_BUILD_TYPE=Release $BLAS_ARG 2>&1 \
+    cmake "$SCRIPT_DIR" -DCMAKE_BUILD_TYPE=Release $BLAS_ARG $NATIVE_ARG 2>&1 \
         | grep -E "^--|BLAS|LAPACK|Build type|L-BFGS"
     cmake --build . -j"$(nproc)" 2>&1 | tail -5
     cd "$SCRIPT_DIR"
@@ -133,7 +149,7 @@ fi
 
 # ── Install: scikit-build-core compiles the C library during pip install ──
 echo "=== Building & installing picoBO ==="
-$PYTHON -m pip install "$SCRIPT_DIR" $PIP_BLAS 2>&1 | tail -4
+$PYTHON -m pip install "$SCRIPT_DIR" $PIP_BLAS $PIP_NATIVE 2>&1 | tail -4
 ok "picobo installed"
 
 # Verify import + numerics self-check (fails loudly on a broken BLAS)

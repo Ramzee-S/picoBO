@@ -72,14 +72,16 @@ ask/tell loop, the low-level GP, and noisy objectives.
 
 ## Installation
 
-> **⚠️ Platform support — Linux x86-64 only.** picoBO is currently built and
-> tested on **64-bit Linux (x86-64)** only, where the source install below is
-> the supported path. **macOS and Windows are not supported and are not a
-> current priority** — the C core is portable, but the build has not been set up
-> or validated there, so a build may or may not work. **Non-x86 CPUs (aarch64 /
-> Apple Silicon / ARM) cannot currently be built** either: the build targets the
-> `x86-64-v3` ISA (see the CPU note under *Prebuilt wheel*). Support for other
-> platforms may come later but is not promised.
+> **⚠️ Platform support — Linux (x86-64 primary; aarch64 builds from source).**
+> picoBO is developed and tested on **64-bit Linux (x86-64)**, where the source
+> install below is the supported path and prebuilt wheels are provided.
+> **Linux aarch64 (ARM64 — e.g. NVIDIA Jetson/Tegra) also builds from source**
+> and passes the full test suite; `install.sh` detects a non-x86 CPU and tunes
+> the build automatically (`pip install .` works directly too). No aarch64 wheels
+> are published yet, so use the source install (Option 1) there. **macOS and
+> Windows are not supported and are not a current priority** — the C core is
+> portable, but the build has not been set up or validated there, so a build may
+> or may not work. Support for other platforms may come later but is not promised.
 
 Pick whichever fits: a **source install** (the primary path — `pip` builds the C
 library for you), a **prebuilt wheel** (when one is available; no build tools

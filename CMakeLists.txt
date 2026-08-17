@@ -17,15 +17,23 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 # NATIVE_ARCH=ON tunes for the build machine (fastest, non-portable binary).
-# Turn OFF for binaries meant to run on other machines (e.g. wheels): the
+# Turn OFF for binaries meant to run on other machines (e.g. wheels): on x86 the
 # portable target is x86-64-v3, which requires an AVX2-capable CPU (Intel
-# Haswell / AMD Excavator, ~2013+). This is the wheels' CPU floor. (picoBO's own
+# Haswell / AMD Excavator, ~2013+). This is the x86 wheels' CPU floor. On other
+# architectures (e.g. aarch64) there is no x86-64-v3 equivalent to name, so the
+# portable build falls back to the compiler's generic baseline. (picoBO's own
 # SIMD is not runtime-dispatched; only the vendored OpenBLAS is DYNAMIC_ARCH.)
 option(NATIVE_ARCH "Optimize for the build machine's CPU (-march=native)" ON)
 if(NATIVE_ARCH)
     set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG")
 else()
-    set(CMAKE_C_FLAGS_RELEASE "-O3 -march=x86-64-v3 -DNDEBUG")
+    # Portable target: x86-64-v3 on x86, generic baseline elsewhere. gcc rejects
+    # -march=x86-64-v3 on non-x86 archs (e.g. aarch64), so only pass it on x86.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        set(CMAKE_C_FLAGS_RELEASE "-O3 -march=x86-64-v3 -DNDEBUG")
+    else()
+        set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG")
+    endif()
 endif()
 set(CMAKE_C_FLAGS_DEBUG "-g -O0 -fsanitize=address -DDEBUG")
 
