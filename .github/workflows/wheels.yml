@@ -6,10 +6,14 @@ name: wheels
 #
 # Publishing uses PyPI "Trusted Publishing" (OIDC) — no API tokens are stored.
 # See dev/notes/PYPI_RELEASE.md for the one-time PyPI-side setup and the exact
-# release steps. Triggers:
-#   • push tag v*          → build only (no publish; safe by default)
+# release steps.
+#
+# PUBLISHING IS MANUAL-DISPATCH-ONLY. Nothing git-driven ever uploads to PyPI:
+# a push, a tag, and a GitHub Release all build artifacts at most. A PyPI/TestPyPI
+# upload happens ONLY when you run this workflow from the Actions tab and set the
+# `publish` input. Triggers:
+#   • push tag v*          → build only (no publish)
 #   • workflow_dispatch    → build, and publish to TestPyPI / PyPI per `publish`
-#   • release published    → build and publish to PyPI
 on:
   workflow_dispatch:
     inputs:
@@ -20,8 +24,6 @@ on:
         default: none
   push:
     tags: ["v*"]
-  release:
-    types: [published]
 
 jobs:
   wheels:
@@ -74,14 +76,13 @@ jobs:
           repository-url: https://test.pypi.org/legacy/
 
   # ── Publish to real PyPI ───────────────────────────────────────────────
-  # Fires on a published GitHub Release, or manually with publish = pypi.
+  # Manual only: run the workflow with publish = pypi. A GitHub Release does
+  # NOT publish — publishing is a deliberate, explicit dispatch.
   publish-pypi:
     name: publish → PyPI
     needs: [wheels, sdist]
     runs-on: ubuntu-latest
-    if: >-
-      github.event_name == 'release' ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish == 'pypi')
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == 'pypi'
     environment:
       name: pypi
       url: https://pypi.org/p/picobo
