@@ -3,8 +3,16 @@
  * Design principles:
  *   1. Single header, single shared library
  *   2. All matrices are double*, column-major (LAPACK-compatible)
- *   3. No dynamic allocation in hot paths (user provides workspace)
- *   4. Thread-safe: no global state (everything in gp_model_t)
+ *   3. Model state lives in a preallocated per-model workspace (gp_model_t),
+ *      grown amortized as N increases. Repeated fit/update/predict on a fixed
+ *      capacity does not reallocate the model buffers. Some paths (prediction,
+ *      acquisition, and acquisition optimization) do allocate small temporary
+ *      buffers per call.
+ *   4. NOT thread-safe. A gp_model_t must not be shared across threads
+ *      concurrently, and the library additionally keeps process-global state:
+ *      a global RNG seeded via gp_seed_rng() (used by hyperopt restart draws)
+ *      and process-global BLAS thread controls. Run one model per thread or
+ *      process and parallelize with processes, not threads.
  *   5. ARD mode system: isotropic/grouped/full with zero hot-path cost
  */
 

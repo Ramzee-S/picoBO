@@ -13,7 +13,7 @@
 #define PICOBO_MAX_GROUPS   64
 /* Keep in sync with python/picobo/__init__.py (checked by tests/test_build.py
  * via gp_version()). */
-#define PICOBO_VERSION     "0.4.0.10"
+#define PICOBO_VERSION     "0.4.0.11"
 
 /* Fixed-size stack buffers throughout the C core are sized by PICOBO_MAX_DIM,
  * while gp_create() only admits n_dim <= GP_MAX_DIM. If a future edit raised
@@ -191,7 +191,10 @@ static inline double gp_noise_diag(const gp_model_t* m, int i) {
 
 /* utils.c */
 void   picobo_precompute_inv_ls2(gp_model_t* model);
-void   picobo_ensure_capacity(gp_model_t* model, int N_needed);
+/* Grow the model's preallocated buffers to hold at least N_needed points.
+ * Atomic: on allocation failure the model is left completely unchanged.
+ * Returns 0 on success, -1 on out-of-memory. */
+int    picobo_ensure_capacity(gp_model_t* model, int N_needed);
 /* Gather column-major rows into a contiguous row-major buffer for SIMD:
  * out[i*D + d] = X_cm[i + d*lda]. Returns malloc'd buffer (caller frees)
  * or NULL on allocation failure (callers keep a strided scalar fallback). */

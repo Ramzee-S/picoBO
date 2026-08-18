@@ -92,10 +92,10 @@ void picobo_precompute_inv_ls2(gp_model_t* model)
 }
 
 /* ── picobo_ensure_capacity ─────────────────────────────────── */
-void picobo_ensure_capacity(gp_model_t* model, int N_needed)
+int picobo_ensure_capacity(gp_model_t* model, int N_needed)
 {
     if (N_needed <= model->N_alloc)
-        return;
+        return 0;
 
     const int D        = model->D;
     const int old_cap  = model->N_alloc;
@@ -105,63 +105,69 @@ void picobo_ensure_capacity(gp_model_t* model, int N_needed)
     if (new_cap < 256)
         new_cap = 256;
 
-    /* ── X: N_alloc * D, preserve existing data ──────────────── */
-    double* new_X = (double*)calloc((size_t)new_cap * D, sizeof(double));
+    /* Allocate ALL replacement buffers up front. Only if every allocation
+     * succeeds do we copy the retained data, free the old buffers, and swap
+     * the new ones in. On any failure we free the partial set and leave the
+     * model completely untouched, so a failed growth can never destroy valid
+     * existing storage (the previous code freed each old buffer immediately
+     * after allocating its replacement, so an OOM mid-way left the model with
+     * NULL pointers at the new capacity). Returns 0 on success, -1 on OOM. */
+    double* new_X     = (double*)calloc((size_t)new_cap * D, sizeof(double));
+    double* new_y     = (double*)calloc((size_t)new_cap, sizeof(double));
+    double* new_fn    = (double*)calloc((size_t)new_cap, sizeof(double));
+    double* new_L     = (double*)calloc((size_t)new_cap * new_cap, sizeof(double));
+    double* new_alpha = (double*)calloc((size_t)new_cap, sizeof(double));
+    double* new_Kinv  = (double*)calloc((size_t)new_cap * new_cap, sizeof(double));
+    double* new_wN    = (double*)calloc((size_t)new_cap, sizeof(double));
+    double* new_wN2   = (double*)calloc((size_t)new_cap, sizeof(double));
+    double* new_wNN   = (double*)calloc((size_t)new_cap * new_cap, sizeof(double));
+
+    if (!new_X || !new_y || !new_fn || !new_L || !new_alpha ||
+        !new_Kinv || !new_wN || !new_wN2 || !new_wNN) {
+        free(new_X); free(new_y); free(new_fn); free(new_L);
+        free(new_alpha); free(new_Kinv);
+        free(new_wN); free(new_wN2); free(new_wNN);
+        return -1;   /* model left unchanged */
+    }
+
+    /* ── Preserve retained data into the wider layout ────────── */
     if (model->X && model->N > 0) {
-        /* X is stored column-major: D columns of N_alloc rows each.
-         * Copy each column's valid rows, placing them in the wider layout. */
+        /* X is column-major: D columns of N_alloc rows each. Copy each
+         * column's valid rows into the wider layout. */
         for (int d = 0; d < D; d++) {
             memcpy(new_X + (size_t)d * new_cap,
                    model->X + (size_t)d * old_cap,
                    (size_t)model->N * sizeof(double));
         }
     }
-    free(model->X);
-    model->X = new_X;
-
-    /* ── y: N_alloc, preserve existing data ──────────────────── */
-    double* new_y = (double*)calloc((size_t)new_cap, sizeof(double));
     if (model->y && model->N > 0)
         memcpy(new_y, model->y, (size_t)model->N * sizeof(double));
-    free(model->y);
-    model->y = new_y;
-
-    /* ── fixed_noise: N_alloc, preserve existing data ─────────── */
-    double* new_fn = (double*)calloc((size_t)new_cap, sizeof(double));
     if (model->fixed_noise && model->N > 0)
         memcpy(new_fn, model->fixed_noise, (size_t)model->N * sizeof(double));
-    free(model->fixed_noise);
-    model->fixed_noise = new_fn;
-
-    /* ── L: N_alloc * N_alloc, zero-fill new areas ───────────── */
-    double* new_L = (double*)calloc((size_t)new_cap * new_cap, sizeof(double));
     if (model->L && model->N > 0) {
-        /* Copy existing lower-triangular factor column by column */
+        /* Lower-triangular Cholesky factor, column by column. */
         for (int j = 0; j < model->N; j++) {
             memcpy(new_L + (size_t)j * new_cap,
                    model->L + (size_t)j * old_cap,
                    (size_t)model->N * sizeof(double));
         }
     }
-    free(model->L);
-    model->L = new_L;
+    /* alpha, K_inv and the workspaces carry no data worth preserving across a
+     * grow: alpha and K_inv are recomputed by the next factorization, and the
+     * workspaces are scratch. They start zeroed (calloc). */
 
-    /* ── alpha: N_alloc ──────────────────────────────────────── */
-    free(model->alpha);
-    model->alpha = (double*)calloc((size_t)new_cap, sizeof(double));
-
-    /* ── K_inv: N_alloc * N_alloc ────────────────────────────── */
-    free(model->K_inv);
-    model->K_inv = (double*)calloc((size_t)new_cap * new_cap, sizeof(double));
+    /* ── Commit: free old buffers, swap in the new ones ──────── */
+    free(model->X);           model->X = new_X;
+    free(model->y);           model->y = new_y;
+    free(model->fixed_noise); model->fixed_noise = new_fn;
+    free(model->L);           model->L = new_L;
+    free(model->alpha);       model->alpha = new_alpha;
+    free(model->K_inv);       model->K_inv = new_Kinv;
     model->K_inv_valid = 0;
-
-    /* ── Workspace buffers (no data to preserve) ─────────────── */
-    free(model->work_N);
-    free(model->work_N2);
-    free(model->work_NN);
-    model->work_N  = (double*)calloc((size_t)new_cap, sizeof(double));
-    model->work_N2 = (double*)calloc((size_t)new_cap, sizeof(double));
-    model->work_NN = (double*)calloc((size_t)new_cap * new_cap, sizeof(double));
+    free(model->work_N);      model->work_N  = new_wN;
+    free(model->work_N2);     model->work_N2 = new_wN2;
+    free(model->work_NN);     model->work_NN = new_wNN;
 
     model->N_alloc = new_cap;
+    return 0;
 }

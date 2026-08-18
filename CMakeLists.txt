@@ -243,13 +243,25 @@ else()
     install(FILES include/picobo.h DESTINATION include)
 endif()
 
-# Tests
+# Native C tests (direct C-ABI, no Python). Built when the sources are present;
+# registered with CTest so `ctest` runs them and the ASan/UBSan CI job can
+# execute them under the sanitizers. They link the SHARED picobo target (not
+# picobo_static): the shared library resolves BLAS internally and exports the
+# internal kernel symbols that test_kernel exercises, avoiding a static
+# link-order problem between the bundled L-BFGS-B and a symbol-prefixed BLAS.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gp.c")
-    add_executable(test_gp tests/test_gp.c)
-    target_link_libraries(test_gp picobo_static)
+    enable_testing()
 
+    add_executable(test_gp tests/test_gp.c)
+    target_link_libraries(test_gp picobo m)
+    add_test(NAME test_gp COMMAND test_gp)
+
+    # test_kernel reaches internal kernel routines, so it needs the private
+    # src/ include path for picobo_internal.h.
     add_executable(test_kernel tests/test_kernel.c)
-    target_link_libraries(test_kernel picobo_static)
+    target_include_directories(test_kernel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_kernel picobo m)
+    add_test(NAME test_kernel COMMAND test_kernel)
 endif()
 
 # Benchmarks

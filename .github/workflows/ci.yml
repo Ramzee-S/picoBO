@@ -50,3 +50,90 @@ jobs:
       # Uses the installed package (the source tree has no compiled .so).
       - name: sklearn numerical validation
         run: python tests/test_validate_sklearn.py
+
+  # ── Clang build ──────────────────────────────────────────────────────────
+  # The core matrix builds with GCC. This job compiles the C engine with Clang
+  # and runs the full suite, so portability / UB issues that only Clang's front
+  # end and codegen expose surface here (per the v0.4.0.10 review). It is not
+  # -Werror: it gates on the tests passing under a Clang build, and Clang's
+  # warnings remain visible in the build log.
+  clang-build:
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang gfortran libopenblas-dev liblapack-dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build & install (Clang)
+        # scikit-build-core honors CC/CXX for the C compile; the vendored
+        # L-BFGS-B still builds with gfortran.
+        run: pip install .[dev]
+      - name: Numerics self-check
+        run: python -c "import picobo; picobo.verify_numerics()"
+      - name: Tests
+        run: python -m pytest tests/ -q
+      - name: sklearn numerical validation
+        run: python tests/test_validate_sklearn.py
+
+  # ── AddressSanitizer + UndefinedBehaviorSanitizer ────────────────────────
+  # A Debug build instrumented with ASan+UBSan. It runs BOTH the native C tests
+  # (test_gp / test_kernel, directly on the C ABI) and the full Python suite
+  # over the ctypes boundary — the place an out-of-bounds native read or an
+  # undefined-behavior regression is caught. UBSan runs with -fno-sanitize-
+  # recover so any UB aborts the job; ASan halts on the first error.
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc gfortran libopenblas-dev liblapack-dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python test dependencies
+        # The C library is built directly by CMake below (not via pip), so only
+        # the runtime + test dependencies are needed here.
+        run: pip install numpy scipy scikit-learn pytest
+
+      - name: Configure (Debug, ASan+UBSan, system BLAS)
+        # PICOBO_USE_SCIPY_OPENBLAS=OFF => link the apt OpenBLAS directly, so the
+        # instrumented build has no symbol-prefixed BLAS to work around. The
+        # CMake POST_BUILD step copies libpicobo.so into python/picobo/, where
+        # the ctypes loader finds it.
+        run: |
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
+            -DPICOBO_USE_SCIPY_OPENBLAS=OFF \
+            -DCMAKE_C_FLAGS_DEBUG="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -DDEBUG"
+
+      - name: Build library + native tests
+        run: cmake --build build-asan --target picobo test_gp test_kernel -j"$(nproc)"
+
+      - name: Native C tests (ASan+UBSan)
+        working-directory: build-asan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --output-on-failure
+
+      - name: Python suite over the ctypes boundary (ASan+UBSan)
+        # The Python interpreter itself is not instrumented, so the ASan runtime
+        # must be preloaded. Leak detection is disabled (the interpreter retains
+        # many allocations at exit by design).
+        env:
+          PYTHONPATH: ${{ github.workspace }}/python
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+          python -c "import picobo; picobo.verify_numerics()"
+          python -m pytest tests/ -q
+          python tests/test_validate_sklearn.py

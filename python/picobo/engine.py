@@ -60,6 +60,67 @@ def _validate_fit_xy(X, y, n_dim):
     return X, y, N
 
 
+def _as_test_matrix(X, n_dim, name="X_test", check_finite=True):
+    """Convert and validate a test/candidate matrix at the ctypes boundary.
+
+    The prediction and acquisition C entry points take the point count from
+    ``X.shape[0]`` and read ``n_dim`` columns per row straight from the array
+    pointer. Without this guard a 1-D input of shape ``(n_dim,)`` is misread as
+    ``n_dim`` points, and a matrix with the wrong column count causes the C
+    layer to read past the buffer (out-of-bounds) and return plausible garbage.
+    Both are rejected here so malformed input becomes a ``ValueError`` rather
+    than an unsafe native read.
+
+    The shape/column checks are O(1) (integer comparisons on ``X.shape``) and
+    free relative to the C work. ``check_finite`` (a full O(M*n_dim) scan) is on
+    by default to match :func:`_validate_fit_xy`; it is still negligible beside
+    the O(N^2 * M) prediction cost, but callers on trusted internal paths may
+    pass ``check_finite=False``.
+    """
+    X = np.asfortranarray(X, dtype=np.float64)
+    if X.ndim != 2:
+        raise ValueError(
+            f"{name} must be 2-D (M, n_dim={n_dim}); got shape {X.shape}. "
+            f"For a single point use X.reshape(1, -1).")
+    if X.shape[1] != n_dim:
+        raise ValueError(
+            f"{name} has {X.shape[1]} columns, expected n_dim={n_dim}")
+    if check_finite and not np.all(np.isfinite(X)):
+        raise ValueError(f"{name} contains non-finite values (NaN or Inf)")
+    return X
+
+
+def _as_theta_vector(v, n_theta, name):
+    """Convert and validate a length-``n_theta`` parameter vector for C.
+
+    ``gp_set_theta``/``gp_set_theta_bounds``/``gp_set_prior`` all ``memcpy``
+    exactly ``n_theta`` doubles from the passed pointer, so a shorter array is
+    an out-of-bounds read. Enforce the exact length and finiteness here.
+    """
+    v = np.ascontiguousarray(v, dtype=np.float64).ravel()
+    if v.size != n_theta:
+        raise ValueError(
+            f"{name} has length {v.size}, expected n_theta={n_theta}")
+    if not np.all(np.isfinite(v)):
+        raise ValueError(f"{name} contains non-finite values (NaN or Inf)")
+    return v
+
+
+def _as_bounds(lb, ub, n_dim):
+    """Convert and validate acquisition-optimizer bounds (each length n_dim)."""
+    lb = np.ascontiguousarray(lb, dtype=np.float64).ravel()
+    ub = np.ascontiguousarray(ub, dtype=np.float64).ravel()
+    if lb.size != n_dim or ub.size != n_dim:
+        raise ValueError(
+            f"bounds must each have length n_dim={n_dim}; "
+            f"got lb={lb.size}, ub={ub.size}")
+    if not np.all(np.isfinite(lb)) or not np.all(np.isfinite(ub)):
+        raise ValueError("bounds contain non-finite values (NaN or Inf)")
+    if np.any(ub < lb):
+        raise ValueError("each upper bound must be >= its lower bound")
+    return lb, ub
+
+
 def seed_rng(seed):
     """Seed picoBO's library-global RNG (hyperopt restart draws).
 
@@ -126,7 +187,14 @@ class GP:
                 UserWarning,
                 stacklevel=2,
             )
-        kernel_id = KERNELS.get(kernel, 0)
+        if kernel not in KERNELS:
+            raise ValueError(
+                f"kernel must be one of {sorted(KERNELS)}, got {kernel!r}")
+        if ard_mode not in ARD_MODES:
+            raise ValueError(
+                f"ard_mode must be one of {sorted(ARD_MODES)}, "
+                f"got {ard_mode!r}")
+        kernel_id = KERNELS[kernel]
         self._ptr = _c.gp_create(c_int(n_dim), c_int(kernel_id))
         if not self._ptr:
             raise MemoryError("Failed to create GP model")
@@ -248,7 +316,7 @@ class GP:
         _c.gp_set_use_cg(self._ptr, c_int(1 if use_cg else 0))
 
     def set_theta(self, theta):
-        theta = np.ascontiguousarray(theta, dtype=np.float64)
+        theta = _as_theta_vector(theta, self.n_theta, "theta")
         _c.gp_set_theta(self._ptr, _ptr(theta))
 
     def get_theta(self):
@@ -258,19 +326,26 @@ class GP:
         return theta
 
     def set_theta_bounds(self, lower, upper):
-        lower = np.ascontiguousarray(lower, dtype=np.float64)
-        upper = np.ascontiguousarray(upper, dtype=np.float64)
+        lower = _as_theta_vector(lower, self.n_theta, "lower")
+        upper = _as_theta_vector(upper, self.n_theta, "upper")
         _c.gp_set_theta_bounds(self._ptr, _ptr(lower), _ptr(upper))
 
     # ── ARD Mode ──────────────────────────────────────────────
 
     def set_ard_mode(self, mode, groups=None):
         """Set ARD mode. For 'grouped', pass groups as list of lists."""
+        if mode not in ARD_MODES:
+            raise ValueError(
+                f"ard_mode must be one of {sorted(ARD_MODES)}, got {mode!r}")
         if groups is not None:
             n_groups = len(groups)
             dim_to_group = np.zeros(self._n_dim, dtype=np.int32)
             for g, dims in enumerate(groups):
                 for d in dims:
+                    if not (0 <= d < self._n_dim):
+                        raise ValueError(
+                            f"group dimension index {d} out of range "
+                            f"[0, {self._n_dim})")
                     dim_to_group[d] = g
             _c.gp_set_groups(self._ptr, _ptr_int(dim_to_group), c_int(n_groups))
         ret = _c.gp_set_ard_mode(self._ptr, c_int(ARD_MODES[mode]))
@@ -293,8 +368,10 @@ class GP:
     # ── Prior ─────────────────────────────────────────────────
 
     def set_prior(self, mean, var):
-        mean = np.ascontiguousarray(mean, dtype=np.float64)
-        var = np.ascontiguousarray(var, dtype=np.float64)
+        mean = _as_theta_vector(mean, self.n_theta, "prior mean")
+        var = _as_theta_vector(var, self.n_theta, "prior var")
+        if np.any(var <= 0.0):
+            raise ValueError("prior var entries must be > 0")
         _c.gp_set_prior(self._ptr, _ptr(mean), _ptr(var))
 
     def clear_prior(self):
@@ -448,6 +525,10 @@ class GP:
     def set_refit_strategy(self, strategy, interval=5):
         strategies = {"full": 0, "warm": 1, "none": 2, "periodic": 3,
                       "adaptive": 4}
+        if strategy not in strategies:
+            raise ValueError(
+                f"strategy must be one of {sorted(strategies)}, "
+                f"got {strategy!r}")
         _c.gp_set_refit_strategy(self._ptr,
                                  c_int(strategies[strategy]),
                                  c_int(interval))
@@ -491,6 +572,10 @@ class GP:
         offline fitting, not fast BO loops).
         """
         objectives = {"lml": 0, "loo": 1}
+        if objective not in objectives:
+            raise ValueError(
+                f"objective must be one of {sorted(objectives)}, "
+                f"got {objective!r}")
         _c.gp_set_fit_objective(self._ptr, c_int(objectives[objective]))
 
     def set_restart_selection(self, mode):
@@ -503,6 +588,9 @@ class GP:
         O(N^3) inverse per restart — cheap; safe inside the BO loop).
         """
         modes = {"nlml": 0, "loo": 1}
+        if mode not in modes:
+            raise ValueError(
+                f"mode must be one of {sorted(modes)}, got {mode!r}")
         _c.gp_set_restart_selection(self._ptr, c_int(modes[mode]))
 
     # ── Prediction ────────────────────────────────────────────
@@ -518,7 +606,7 @@ class GP:
         -------
         (mean, std) : tuple of arrays, each shape (M,)
         """
-        X_test = np.asfortranarray(X_test, dtype=np.float64)
+        X_test = _as_test_matrix(X_test, self._n_dim)
         M = X_test.shape[0]
         mean = np.empty(M, dtype=np.float64)
         std = np.empty(M, dtype=np.float64)
@@ -528,7 +616,7 @@ class GP:
 
     def predict_mean(self, X_test):
         """Posterior mean only (faster than :meth:`predict` when std is unused)."""
-        X_test = np.asfortranarray(X_test, dtype=np.float64)
+        X_test = _as_test_matrix(X_test, self._n_dim)
         M = X_test.shape[0]
         mean = np.empty(M, dtype=np.float64)
         _c.gp_predict_mean(self._ptr, _ptr(X_test), c_int(M), _ptr(mean))
@@ -542,7 +630,7 @@ class GP:
         with :meth:`predict`'s std. Intended for modest M (batch sizes /
         candidate sets) — cost is O(N^2 M + N M^2).
         """
-        X_test = np.asfortranarray(X_test, dtype=np.float64)
+        X_test = _as_test_matrix(X_test, self._n_dim)
         M = X_test.shape[0]
         mean = np.empty(M, dtype=np.float64)
         cov = np.empty((M, M), dtype=np.float64, order="F")
@@ -564,7 +652,7 @@ class GP:
     # ── Acquisition ───────────────────────────────────────────
 
     def acquisition_ei(self, X_cand, f_best):
-        X_cand = np.asfortranarray(X_cand, dtype=np.float64)
+        X_cand = _as_test_matrix(X_cand, self._n_dim, name="X_cand")
         M = X_cand.shape[0]
         ei = np.empty(M, dtype=np.float64)
         _c.gp_acquisition_ei(self._ptr, _ptr(X_cand), c_int(M),
@@ -578,6 +666,11 @@ class GP:
         in the original input space.
         """
         x = np.ascontiguousarray(x, dtype=np.float64).ravel()
+        if x.size != self._n_dim:
+            raise ValueError(
+                f"x has {x.size} entries, expected n_dim={self._n_dim}")
+        if not np.all(np.isfinite(x)):
+            raise ValueError("x contains non-finite values (NaN or Inf)")
         grad = np.empty(x.size, dtype=np.float64)
         ei = _c.gp_ei_value_grad(self._ptr, _ptr(x), c_double(float(f_best)),
                                  _ptr(grad))
@@ -595,8 +688,7 @@ class GP:
         same on every call. ``n_local_starts=0`` returns the screening
         argmin (no refinement). Returns ``(x_best, ei_best)``.
         """
-        lb = np.ascontiguousarray(lb, dtype=np.float64)
-        ub = np.ascontiguousarray(ub, dtype=np.float64)
+        lb, ub = _as_bounds(lb, ub, self._n_dim)
         x_best = np.empty(self._n_dim, dtype=np.float64)
         try:
             samp = self.ACQ_SAMPLERS[sampler]
@@ -615,8 +707,7 @@ class GP:
     def optimize_lcb(self, lb, ub, kappa=2.0, n_candidates=2048,
                      n_local_starts=5, max_lbfgs_iter=20):
         """Minimize LCB(x) = mu - kappa*sigma in C. Returns ``(x_best, lcb_best)``."""
-        lb = np.ascontiguousarray(lb, dtype=np.float64)
-        ub = np.ascontiguousarray(ub, dtype=np.float64)
+        lb, ub = _as_bounds(lb, ub, self._n_dim)
         x_best = np.empty(self._n_dim, dtype=np.float64)
         val = _c.gp_optimize_lcb(self._ptr, _ptr(lb), _ptr(ub),
                                  c_double(float(kappa)),
@@ -625,7 +716,7 @@ class GP:
         return x_best, val
 
     def acquisition_lcb(self, X_cand, kappa=2.0):
-        X_cand = np.asfortranarray(X_cand, dtype=np.float64)
+        X_cand = _as_test_matrix(X_cand, self._n_dim, name="X_cand")
         M = X_cand.shape[0]
         lcb = np.empty(M, dtype=np.float64)
         _c.gp_acquisition_lcb(self._ptr, _ptr(X_cand), c_int(M),
@@ -633,7 +724,7 @@ class GP:
         return lcb
 
     def acquisition_pi(self, X_cand, f_best):
-        X_cand = np.asfortranarray(X_cand, dtype=np.float64)
+        X_cand = _as_test_matrix(X_cand, self._n_dim, name="X_cand")
         M = X_cand.shape[0]
         pi = np.empty(M, dtype=np.float64)
         _c.gp_acquisition_pi(self._ptr, _ptr(X_cand), c_int(M),
