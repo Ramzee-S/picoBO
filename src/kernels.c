@@ -32,20 +32,7 @@ weighted_sqdist(const double* restrict X1, int i, int lda1,
     return r2;
 }
 
-/**
- * Gather column-major rows into contiguous row-major buffer for SIMD.
- * Xr_out[i*D + d] = X_cm[i + d*lda].  Returns malloc'd buffer (caller frees).
- */
-static double*
-gather_rows(const double* X_cm, int N, int lda, int D)
-{
-    double* Xr = (double*)malloc((size_t)N * (size_t)D * sizeof(double));
-    if (!Xr) return NULL;
-    for (int i = 0; i < N; i++)
-        for (int d = 0; d < D; d++)
-            Xr[i * D + d] = X_cm[i + (size_t)d * lda];
-    return Xr;
-}
+/* Row gathering for SIMD lives in utils.c: picobo_gather_rows. */
 
 /* ── Generic (element-wise) kernel matrix ─────────────────────────── */
 
@@ -86,8 +73,8 @@ kernel_matrix_generic(const gp_model_t* restrict model,
     /* Pre-gather rows into contiguous row-major buffers for SIMD.
      * Cost: O(N*D) copy, but inner loop becomes O(N^2) SIMD operations
      * instead of O(N^2*D) strided scalar ops.  Net win for N > ~20. */
-    double* Xr1 = gather_rows(X1, N1, lda1, D);
-    double* Xr2 = symmetric ? Xr1 : gather_rows(X2, N2, lda2, D);
+    double* Xr1 = picobo_gather_rows(X1, N1, lda1, D);
+    double* Xr2 = symmetric ? Xr1 : picobo_gather_rows(X2, N2, lda2, D);
 
     if (!Xr1 || (!symmetric && !Xr2)) {
         /* Allocation failed — fall back to strided scalar path */
@@ -164,7 +151,7 @@ kernel_matrix_blas_sym(const gp_model_t* restrict model,
         kernel_matrix_generic(model, X, N, lda_X, X, N, lda_X, 1, K_out, ldk);
         return;
     }
-    double* Xr = gather_rows(X, N, lda_X, D);
+    double* Xr = picobo_gather_rows(X, N, lda_X, D);
     if (Xr) {
         for (int i = 0; i < N; i++) {
             const double* row = Xr + (size_t)i * D;

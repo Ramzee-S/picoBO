@@ -162,4 +162,37 @@ static inline double simd_weighted_sqdist(const double *a, const double *b,
 #endif
 }
 
+/**
+ * SIMD weighted squared-difference accumulation:
+ *   acc[i] += coeff * (a[i] - b[i])^2 * w[i]
+ * Used by the kernel-gradient contraction (per-dimension lengthscale
+ * gradients accumulated across pairs, folded into theta buckets once at
+ * the end).
+ */
+static inline void simd_acc_weighted_sqdiff(double *acc, const double *a,
+                                            const double *b, const double *w,
+                                            double coeff, int n) {
+#if PICOBO_HAS_AVX2 && defined(__FMA__)
+    __m256d cf = _mm256_set1_pd(coeff);
+
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i));
+        __m256d w0 = _mm256_loadu_pd(w + i);
+        __m256d dd0 = _mm256_mul_pd(d0, d0);
+        __m256d t0 = _mm256_mul_pd(_mm256_mul_pd(dd0, w0), cf);
+        _mm256_storeu_pd(acc + i, _mm256_add_pd(_mm256_loadu_pd(acc + i), t0));
+    }
+    for (; i < n; i++) {
+        double d = a[i] - b[i];
+        acc[i] += coeff * d * d * w[i];
+    }
+#else
+    for (int i = 0; i < n; i++) {
+        double d = a[i] - b[i];
+        acc[i] += coeff * d * d * w[i];
+    }
+#endif
+}
+
 #endif /* SIMD_OPS_H */

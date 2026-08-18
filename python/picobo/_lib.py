@@ -268,6 +268,14 @@ _lib.gp_optimize_ei.argtypes = [
 ]
 _lib.gp_optimize_ei.restype = c_double
 
+# gp_optimize_ei_sampler (explicit screening sampler: 0=sobol 1=halton
+# 2=uniform 3=lhs)
+_lib.gp_optimize_ei_sampler.argtypes = [
+    c_void_p, c_double_p, c_double_p, c_double,
+    c_int, c_int, c_int, c_int, c_double_p,
+]
+_lib.gp_optimize_ei_sampler.restype = c_double
+
 # gp_optimize_lcb
 _lib.gp_optimize_lcb.argtypes = [
     c_void_p, c_double_p, c_double_p, c_double,

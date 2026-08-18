@@ -18,6 +18,7 @@
  */
 
 #include "picobo_internal.h"
+#include "simd_ops.h"
 
 /* ----------------------------------------------------------------------- */
 
@@ -41,6 +42,81 @@ dim_to_theta(const gp_model_t* model, int d)
 }
 
 /* ----------------------------------------------------------------------- */
+/* SIMD pair loop, all kernels and ARD modes (gathered contiguous rows).
+ *
+ * Accumulates the PER-DIMENSION lengthscale gradient
+ *
+ *   acc[d] = sum_{i>j} coeff(i,j) * (x_id - x_jd)^2 * inv_ls2[d]
+ *
+ * and folds acc into theta buckets once at the end — valid because the
+ * bucket sum commutes with the pair sum. This removes the per-pair
+ * ls_buf memset and the per-element dim_to_theta switch of the scalar
+ * path, and makes the O(N^2·D) inner loop SIMD over contiguous rows
+ * (the same layout trick as kernel_matrix_generic in kernels.c).
+ * coeff(i,j) folds in the factor 2 for off-diagonal symmetry:
+ *   RBF:        2 * Q_ij * K_ij
+ *   Matern 5/2: 2 * Q_ij * sv * (5/3) * (1 + sqrt5·r) * exp(-sqrt5·r)
+ *   Matern 3/2: 2 * Q_ij * 3 * sv * exp(-sqrt3·r)
+ * (diagonal pairs contribute no lengthscale gradient: all diffs are 0). */
+static void
+grad_pairs_simd(const gp_model_t* restrict model,
+                const double* restrict Xr, int N,
+                const double* restrict K, int ldk,
+                const double* restrict Q, int ldq,
+                double* restrict grad_out)
+{
+    const int D = model->D;
+    const int sv_idx = gp_sv_index(model);
+    const int n_ls = sv_idx;
+    const double* restrict inv_ls2 = model->inv_ls2;
+    const double sv = model->signal_var;
+    const gp_kernel_t kern = model->kernel;
+
+    double acc[PICOBO_MAX_DIM];
+    memset(acc, 0, (size_t)D * sizeof(double));
+    double grad_sv = 0.0;
+
+    for (int j = 0; j < N; j++) {
+        grad_sv += Q[j + (size_t)j * ldq] * K[j + (size_t)j * ldk];
+        const double* row_j = Xr + (size_t)j * D;
+
+        for (int i = j + 1; i < N; i++) {
+            double Qij = Q[i + (size_t)j * ldq];
+            double Kij = K[i + (size_t)j * ldk];
+            grad_sv += 2.0 * Qij * Kij;
+
+            double coeff;
+            if (kern == GP_KERNEL_MATERN_52 || kern == GP_KERNEL_MATERN_32) {
+                const double* row_i = Xr + (size_t)i * D;
+                double r2 = simd_weighted_sqdist(row_i, row_j, inv_ls2, D);
+                double r = sqrt(r2);
+                if (kern == GP_KERNEL_MATERN_52) {
+                    double s5r = SQRT5 * r;
+                    coeff = 2.0 * Qij * sv * (5.0 / 3.0) * (1.0 + s5r)
+                            * exp(-s5r);
+                } else {
+                    coeff = 2.0 * Qij * 3.0 * sv * exp(-SQRT3 * r);
+                }
+            } else {  /* RBF (and, like the scalar dispatch, any unknown) */
+                coeff = 2.0 * Qij * Kij;
+            }
+
+            simd_acc_weighted_sqdiff(acc, Xr + (size_t)i * D, row_j,
+                                     inv_ls2, coeff, D);
+        }
+    }
+
+    /* Fold per-dimension accumulators into theta buckets, apply -0.5. */
+    for (int d = 0; d < D; d++)
+        grad_out[dim_to_theta(model, d)] += acc[d];
+    for (int p = 0; p < n_ls; p++)
+        grad_out[p] *= -0.5;
+    grad_out[sv_idx] = -0.5 * grad_sv;
+}
+
+/* ----------------------------------------------------------------------- */
+/* Scalar fallbacks (strided X), used when row gathering cannot allocate.  */
+
 /* RBF kernel gradient accumulation. */
 static void
 grad_rbf(const gp_model_t* restrict model,
@@ -309,6 +385,15 @@ kernel_grad(const gp_model_t* model,
 {
     /* Zero the output buffer. */
     memset(grad_out, 0, (size_t)model->n_theta * sizeof(double));
+
+    /* SIMD path on gathered contiguous rows (same trick as kernels.c);
+     * scalar strided fallback only if the gather cannot allocate. */
+    double* Xr = picobo_gather_rows(X, N, lda_X, model->D);
+    if (Xr) {
+        grad_pairs_simd(model, Xr, N, K, ldk, Q, ldq, grad_out);
+        free(Xr);
+        return;
+    }
 
     switch (model->kernel) {
     case GP_KERNEL_RBF:

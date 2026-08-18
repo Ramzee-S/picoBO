@@ -257,17 +257,36 @@ class Optimizer:
         degrade past adaptive_nlpd_delta / adaptive_cov_delta since the
         last refit. Monitoring costs one O(N^3) diagnostic per tell
         (sub-ms at N~100, ~10 ms at N~500) — FAST at loop sizes.
-    refit_interval : int
+    refit_interval : int or "auto"
         Refit every K updates (for 'periodic'; the fallback ceiling for
-        'adaptive').
+        'adaptive'). "auto" (periodic only): geometric-in-N schedule —
+        refit roughly every ~12% growth of the training set
+        (interval = n_train // 8, clamped to [1, 50]); the hyperparameter
+        posterior concentrates as N grows, so late fixed-interval refits
+        are mostly wasted O(N^3) work.
     n_restarts : int
         Number of random restarts for full hyperopt.
-    n_sobol_candidates : int
-        Number of Sobol candidates for acquisition screening.
+    n_sobol_candidates : int or "auto"
+        Number of candidates for acquisition screening. "auto": D-scaled
+        (min(2048, max(256, 64*D))) — the screen only seeds the top-K
+        local refinement, so its size should track D, not a flat 2048.
     n_local_starts : int
         Number of top candidates to refine with L-BFGS.
     max_local_iters : int
         Max L-BFGS iterations per local start.
+    candidate_sampler : str
+        Screening sequence for acquisition candidates: 'sobol' (default),
+        'halton', 'uniform', or 'lhs'. The C path's candidate set is
+        deterministic and identical on every call within a run; the
+        Python fallback path (experimental flags active) re-scrambles
+        per step.
+    preset : str or None
+        None (default) or "fast". "fast" swaps the stock defaults for the
+        benchmark-validated fast configuration — refit_interval="auto" +
+        n_sobol_candidates="auto" (1.4-1.8x at 40-100-eval budgets,
+        2.6-4.3x at 300-eval budgets, no measured quality loss on the
+        5-function x 4-dimension suite). Values passed explicitly
+        (different from the stock defaults) win over the preset.
     optimize_noise : bool
         If True, jointly learn noise variance via L-BFGS.
     y_standardize : bool
@@ -357,6 +376,8 @@ class Optimizer:
                  refit_interval=5, n_restarts=3,
                  n_sobol_candidates=2048, n_local_starts=5,
                  max_local_iters=20,
+                 candidate_sampler="sobol",
+                 preset=None,
                  optimize_noise=True,
                  y_standardize=True,
                  acq_strategy="ei_ts",
@@ -379,6 +400,21 @@ class Optimizer:
                  adaptive_nlpd_delta=0.2,
                  adaptive_cov_delta=0.15,
                  seed=None):
+        # Presets swap the stock defaults for a validated configuration;
+        # any value you pass explicitly (i.e. different from the stock
+        # default) wins over the preset.
+        if preset is not None:
+            if preset != "fast":
+                raise ValueError(
+                    f"preset must be None or 'fast', got {preset!r}")
+            # "fast" (benchmark-validated, see _speedup_analysis_plan.md
+            # §10): auto refit cadence + D-scaled screen. 1.4-1.8x at
+            # 40-100-eval budgets, 2.6-4.3x at 300-eval budgets, no
+            # measured quality loss.
+            if refit_interval == 5:
+                refit_interval = "auto"
+            if n_sobol_candidates == 2048:
+                n_sobol_candidates = "auto"
         self._gp = GP(n_dim, kernel=kernel, noise=noise,
                           ard_mode=ard_mode,
                           learn_noise=optimize_noise)
@@ -401,8 +437,17 @@ class Optimizer:
         # repetitions with different initial data decorrelate.
         self._seed = seed
         self._strategy = refit_strategy
+        # refit_interval: int, or "auto" for a geometric-in-N schedule
+        # (the theta posterior concentrates as N grows, so refit roughly
+        # every ~12% growth of the training set; see _periodic_interval).
+        if not (refit_interval == "auto"
+                or (isinstance(refit_interval, int) and refit_interval >= 1)):
+            raise ValueError(
+                f"refit_interval must be a positive int or 'auto', "
+                f"got {refit_interval!r}")
         self._refit_interval = refit_interval
         self._updates = 0
+        self._last_refit_updates = 0   # for the "auto" periodic schedule
         self._X = None
         self._y = None
 
@@ -414,10 +459,23 @@ class Optimizer:
         self._adapt_ref = None
 
         # C-level acquisition optimization parameters
+        # n_sobol_candidates: int, or "auto" for a D-scaled screen size
+        # (the flat default is oversized at low D; see _n_sobol_candidates).
+        if not (n_sobol_candidates == "auto"
+                or (isinstance(n_sobol_candidates, int)
+                    and n_sobol_candidates >= 1)):
+            raise ValueError(
+                f"n_sobol_candidates must be a positive int or 'auto', "
+                f"got {n_sobol_candidates!r}")
         self._n_sobol_candidates_base = n_sobol_candidates
         self._n_local_starts = n_local_starts
         self._max_local_iters = max_local_iters
         self._adaptive_candidates = adaptive_candidates
+        if candidate_sampler not in GP.ACQ_SAMPLERS:
+            raise ValueError(
+                f"candidate_sampler must be one of "
+                f"{sorted(GP.ACQ_SAMPLERS)}, got {candidate_sampler!r}")
+        self._candidate_sampler = candidate_sampler
 
         # Noise optimization
         self._optimize_noise = optimize_noise
@@ -468,11 +526,44 @@ class Optimizer:
 
     @property
     def _n_sobol_candidates(self):
-        """Effective candidate count, scaled with D if adaptive."""
+        """Effective candidate count, scaled with D if adaptive/auto."""
         base = self._n_sobol_candidates_base
+        if base == "auto":
+            # D-scaled screen: the screen only seeds the top-K local
+            # refinement, so coverage should track D, not a flat 2048.
+            return min(2048, max(256, 64 * self._n_dim))
         if self._adaptive_candidates:
             return base * max(1, self._n_dim // 5)
         return base
+
+    def _periodic_interval(self):
+        """Effective refit interval for refit_strategy='periodic'.
+
+        Fixed int: legacy behavior. "auto": geometric-in-N — refit roughly
+        every ~12% growth of the training set (interval = n_train // 8,
+        clamped to [5, 50], so small-N behavior matches the default fixed
+        interval and the schedule only *relaxes* as N grows); the
+        hyperparameter posterior concentrates as N grows, so late
+        fixed-interval refits are mostly wasted O(N^3) work.
+        """
+        if self._refit_interval == "auto":
+            n = 0 if self._y is None else len(self._y)
+            return max(5, min(50, n // 8))
+        return self._refit_interval
+
+    def _periodic_should_refit(self, prev_updates):
+        """Refit decision for the 'periodic' strategy, covering a batch of
+        updates from prev_updates to self._updates.
+
+        Fixed interval keeps the legacy modulo semantics exactly; "auto"
+        counts updates since the last refit against the current
+        _periodic_interval().
+        """
+        if self._refit_interval == "auto":
+            return (self._updates - self._last_refit_updates
+                    >= self._periodic_interval())
+        interval = self._refit_interval
+        return (self._updates // interval) > (prev_updates // interval)
 
     # ── Input warping ───────────────────────────────────────────
 
@@ -691,6 +782,7 @@ class Optimizer:
         self._updates = 0
         self._acq_step = 0
         self._since_refit = 0
+        self._last_refit_updates = 0
         self._adapt_ref = None
 
         # Compute theta ensemble after fit
@@ -700,8 +792,9 @@ class Optimizer:
     def _adaptive_should_refit(self):
         """Adaptive strategy: refit at the periodic ceiling, or early when
         the LOO diagnostics degraded past the thresholds since the last
-        refit. Costs one O(N^3) diagnostic per call."""
-        if self._since_refit >= self._refit_interval:
+        refit. Costs one O(N^3) diagnostic per call. The ceiling follows
+        _periodic_interval(), so refit_interval="auto" composes."""
+        if self._since_refit >= self._periodic_interval():
             return True
         d = self._gp.diagnostics()
         if d["n_theta"] == 0:
@@ -751,12 +844,13 @@ class Optimizer:
             if self._theta_ensemble:
                 self._compute_theta_samples()
         elif self._strategy == "periodic":
-            if self._updates % self._refit_interval == 0:
+            if self._periodic_should_refit(self._updates - 1):
                 self._update_warp_params()
                 X_fit = self._warp_X(self._X)
                 y_fit = self._transform_y(self._y)
                 self._gp.fit_warm(X_fit, y_fit,
                                   n_restarts=self._warm_restarts)
+                self._last_refit_updates = self._updates
                 if self._theta_ensemble:
                     self._compute_theta_samples()
             else:
@@ -829,10 +923,9 @@ class Optimizer:
         elif self._strategy == "warm":
             _refit_warm()
         elif self._strategy == "periodic":
-            crossed = (self._updates // self._refit_interval) \
-                    > (prev // self._refit_interval)
-            if crossed:
+            if self._periodic_should_refit(prev):
                 _refit_warm()
+                self._last_refit_updates = self._updates
             else:
                 _incremental()
         elif self._strategy == "adaptive":
@@ -855,6 +948,7 @@ class Optimizer:
             self._gp.fit(X_fit, y_fit, n_restarts=nr)
             self._updates = 0
             self._since_refit = 0
+            self._last_refit_updates = 0
             self._adapt_ref = None
             if self._theta_ensemble:
                 self._compute_theta_samples()
@@ -1000,7 +1094,8 @@ class Optimizer:
 
         return penalty
 
-    def suggest(self, f_best=None, bounds=None, pending=None):
+    def suggest(self, f_best=None, bounds=None, pending=None,
+                _f_best_t_floor=None):
         """Suggest next point using acquisition strategy.
 
         Parameters
@@ -1012,7 +1107,10 @@ class Optimizer:
         pending : array-like (P, d) or None
             Asynchronous BO: points dispatched but not yet evaluated. They are
             fantasized with the mean liar (variance-only GP-BUCB
-            hallucination) and rolled back before returning.
+            hallucination) and rolled back before returning; the EI
+            incumbent is additionally lowered to the best fantasy mean
+            (Kriging-Believer semantics), otherwise EI stays positive at a
+            pending point whose predicted mean beats f_best and re-picks it.
 
         Returns
         -------
@@ -1023,11 +1121,19 @@ class Optimizer:
             pending = np.atleast_2d(np.asarray(pending, dtype=np.float64))
             n_before = self._gp.n_train
             try:
-                for x_p in pending:
-                    x_w = self._warp_x_single(x_p)
-                    mu, _ = self._gp.predict(x_w.reshape(1, -1))
-                    self._gp.update(x_w, mu[0])
-                return self.suggest(f_best=f_best, bounds=bounds)
+                # Mean-liar hallucination is "variance-only" (GP-BUCB):
+                # conditioning on a fantasy equal to the posterior mean leaves
+                # the posterior mean elsewhere unchanged, so predicting all
+                # pending means from the base GP and injecting them in one
+                # block update is exact — identical to the sequential
+                # predict-one/update-one loop, but via level-3 BLAS.
+                X_w = self._warp_X(pending)
+                mu, _ = self._gp.predict(X_w)
+                self._gp.update_batch(X_w, mu)
+                # KB incumbent: fantasies count as observations for EI's
+                # f_best (in the GP's transformed target space).
+                return self.suggest(f_best=f_best, bounds=bounds,
+                                    _f_best_t_floor=float(np.min(mu)))
             finally:
                 self._gp.truncate(n_before)
 
@@ -1042,6 +1148,8 @@ class Optimizer:
 
         # Transform f_best to GP's internal space
         f_best_t = self._transform_y_single(f_best) if f_best is not None else 0.0
+        if _f_best_t_floor is not None:
+            f_best_t = min(f_best_t, _f_best_t_floor)
 
         acq = self._current_acq()
         self._acq_step += 1
@@ -1051,7 +1159,7 @@ class Optimizer:
                 and not self._theta_ensemble and not self._input_warping
                 and not self._local_penalization):
             x_best = np.empty(d, dtype=np.float64)
-            _lib2._lib2.gp_optimize_ei(
+            _lib2._lib2.gp_optimize_ei_sampler(
                 self._gp._ptr,
                 lb.ctypes.data_as(_lib2.c_double_p),
                 ub.ctypes.data_as(_lib2.c_double_p),
@@ -1059,21 +1167,35 @@ class Optimizer:
                 _lib2.c_int(self._n_sobol_candidates),
                 _lib2.c_int(self._n_local_starts),
                 _lib2.c_int(self._max_local_iters),
+                _lib2.c_int(GP.ACQ_SAMPLERS[self._candidate_sampler]),
                 x_best.ctypes.data_as(_lib2.c_double_p),
             )
             return x_best
 
-        # Python-level candidate generation
+        # Python-level candidate generation (sampler-aware; scipy path
+        # re-scrambles per step, unlike the C path's static candidate set)
         n_cand = self._n_sobol_candidates
-        try:
-            from scipy.stats.qmc import Sobol
-            sob = Sobol(d, scramble=True, seed=self._acq_step)
-            n_pow2 = 1
-            while n_pow2 < n_cand:
-                n_pow2 *= 2
-            X_cand_orig = sob.random(n_pow2)[:n_cand]
-        except ImportError:
-            X_cand_orig = np.random.rand(n_cand, d)
+        if self._candidate_sampler == "uniform":
+            X_cand_orig = np.random.default_rng(
+                self._acq_step).random((n_cand, d))
+        else:
+            try:
+                from scipy.stats import qmc
+                if self._candidate_sampler == "halton":
+                    eng = qmc.Halton(d, scramble=True, seed=self._acq_step)
+                    X_cand_orig = eng.random(n_cand)
+                elif self._candidate_sampler == "lhs":
+                    eng = qmc.LatinHypercube(d, seed=self._acq_step)
+                    X_cand_orig = eng.random(n_cand)
+                else:  # sobol
+                    eng = qmc.Sobol(d, scramble=True, seed=self._acq_step)
+                    n_pow2 = 1
+                    while n_pow2 < n_cand:
+                        n_pow2 *= 2
+                    X_cand_orig = eng.random(n_pow2)[:n_cand]
+            except ImportError:
+                X_cand_orig = np.random.default_rng(
+                    self._acq_step).random((n_cand, d))
         X_cand_orig = lb + X_cand_orig * (ub - lb)
 
         # Warp candidates for GP evaluation

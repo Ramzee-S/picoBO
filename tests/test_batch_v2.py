@@ -167,6 +167,26 @@ def test_optimize_ei_regression_guard():
     np.testing.assert_allclose(ei_at, ei_best, rtol=1e-4, atol=1e-8)
 
 
+def test_optimize_ei_screen_only_no_local_starts():
+    """n_local_starts=0 (screen-only, no refinement) must not crash and must
+    return the screening argmin. Regression: K=0 used to read past a 0-byte
+    top_idx allocation and segfault."""
+    gp, X, y = _fit_gp(n=40, d=2, seed=14)
+    lb, ub = np.zeros(2), np.ones(2)
+    f_best = float(y.min())
+    x_scr, ei_scr = gp.optimize_ei(lb, ub, f_best, n_candidates=1024,
+                                   n_local_starts=0)
+    assert np.all(x_scr >= lb - 1e-12) and np.all(x_scr <= ub + 1e-12)
+    # Returned value must equal EI evaluated at the returned point (small
+    # slack: blocked M-candidate variance solve vs single-point solve).
+    ei_at = gp.acquisition_ei(x_scr.reshape(1, -1), f_best)[0]
+    np.testing.assert_allclose(ei_at, ei_scr, rtol=1e-6, atol=1e-12)
+    # ... and refinement can only improve on screen-only.
+    _, ei_ref = gp.optimize_ei(lb, ub, f_best, n_candidates=1024,
+                               n_local_starts=5, max_lbfgs_iter=20)
+    assert ei_ref >= ei_scr - 1e-14
+
+
 def test_ei_value_grad_still_matches_fd():
     gp, X, y = _fit_gp(n=30, d=2, seed=16)
     f_best = float(y.min())
@@ -335,6 +355,74 @@ def test_suggest_with_pending_restores_state_and_avoids_pending():
     np.testing.assert_allclose(sd1, sd0, rtol=0, atol=1e-10)
     assert np.all(x_next >= 0) and np.all(x_next <= 1)
     # The hallucinated pending point must repel the next suggestion.
+    assert np.linalg.norm(x_next - pending[0]) > 1e-3
+
+
+def test_pending_block_injection_matches_sequential_rank1():
+    """The blocked mean-liar injection (one update_batch) must be numerically
+    identical to the sequential predict-one/update-one loop it replaced.
+
+    Justification (GP-BUCB variance-only hallucination): conditioning on a
+    fantasy equal to the posterior mean leaves the posterior mean elsewhere
+    unchanged, so all pending means can be computed from the base GP and
+    injected in one block.
+    """
+    d = 3
+    X0, y0 = _seeded_data(30, d, 40)
+    rng = np.random.default_rng(41)
+    pending = rng.random((4, d))
+    probes = rng.random((25, d))
+
+    def fresh_gp():
+        gp = GP(d, kernel="matern52", noise=1e-6)
+        gp.fit(X0, y0, n_restarts=2)
+        return gp
+
+    # Base posterior at the probes (for the variance-only property check).
+    gp = fresh_gp()
+    mu_base, sd_base = gp.predict(probes)
+
+    # Path A — sequential: predict each pending point from the current
+    # (fantasy-augmented) GP, inject via rank-1 update.
+    gp_a = fresh_gp()
+    for x_p in pending:
+        m, _ = gp_a.predict(x_p.reshape(1, -1))
+        gp_a.update(x_p, m[0])
+    mu_a, sd_a = gp_a.predict(probes)
+
+    # Path B — blocked: all means from the base GP, one block update.
+    gp_b = fresh_gp()
+    mu_p, _ = gp_b.predict(pending)
+    gp_b.update_batch(pending, mu_p)
+    mu_b, sd_b = gp_b.predict(probes)
+
+    np.testing.assert_allclose(mu_b, mu_a, rtol=0, atol=1e-8)
+    np.testing.assert_allclose(sd_b, sd_a, rtol=0, atol=1e-8)
+    # Variance-only property: means unchanged vs base, stds shrunk.
+    np.testing.assert_allclose(mu_b, mu_base, rtol=0, atol=1e-8)
+    assert np.all(sd_b <= sd_base + 1e-12)
+
+
+def test_optimizer_v3_pending_restores_state_and_avoids_pending():
+    """Same rollback/repulsion guarantees for the v3 Optimizer pending path
+    (which now also uses the blocked injection)."""
+    d = 2
+    X0, y0 = _seeded_data(25, d, 42)
+    opt = Optimizer(d, refit_strategy="none", n_restarts=2)
+    opt.tell(X0, y0)
+
+    grid = np.random.default_rng(43).random((30, d))
+    mu0, sd0 = opt.predict(grid)
+    n0 = opt.n_train
+
+    pending = np.atleast_2d(opt.suggest())
+    x_next = opt.suggest(pending=pending)
+
+    assert opt.n_train == n0                     # fantasies rolled back
+    mu1, sd1 = opt.predict(grid)
+    np.testing.assert_allclose(mu1, mu0, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(sd1, sd0, rtol=0, atol=1e-10)
+    assert np.all(x_next >= 0) and np.all(x_next <= 1)
     assert np.linalg.norm(x_next - pending[0]) > 1e-3
 
 

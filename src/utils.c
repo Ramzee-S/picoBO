@@ -47,6 +47,17 @@ double picobo_rand_uniform(double lo, double hi)
     return lo + u * (hi - lo);
 }
 
+/* ── picobo_gather_rows ─────────────────────────────────────── */
+double* picobo_gather_rows(const double* X_cm, int N, int lda, int D)
+{
+    double* Xr = (double*)malloc((size_t)N * (size_t)D * sizeof(double));
+    if (!Xr) return NULL;
+    for (int i = 0; i < N; i++)
+        for (int d = 0; d < D; d++)
+            Xr[i * D + d] = X_cm[i + (size_t)d * lda];
+    return Xr;
+}
+
 /* ── picobo_precompute_inv_ls2 ──────────────────────────────── */
 void picobo_precompute_inv_ls2(gp_model_t* model)
 {

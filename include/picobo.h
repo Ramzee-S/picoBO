@@ -291,7 +291,17 @@ void gp_acquisition_pi(const gp_model_t* model,
 
 /* ── Acquisition optimization (C-level, no Python callbacks) ──── */
 
-/* max_lbfgs_iter > 0: use L-BFGS-B refinement; == 0: coordinate perturbation */
+/* Screening-candidate samplers for gp_optimize_ei_sampler. All are
+ * deterministic: the candidate set is identical on every call within a
+ * run (Sobol/Halton use a fixed offset; uniform/LHS use fixed-seed
+ * xorshift64*), so single-run reproducibility is preserved. */
+#define GP_ACQ_SAMPLER_SOBOL   0
+#define GP_ACQ_SAMPLER_HALTON  1
+#define GP_ACQ_SAMPLER_UNIFORM 2
+#define GP_ACQ_SAMPLER_LHS     3
+
+/* max_lbfgs_iter > 0: use L-BFGS-B refinement; == 0: coordinate perturbation.
+ * n_local_starts == 0: screen-only (returns the screening argmin). */
 double gp_optimize_ei(gp_model_t* model,
                       const double* lb, const double* ub,
                       double f_best,
@@ -306,6 +316,16 @@ double gp_optimize_ei_halton(gp_model_t* model,
                              int n_candidates, int n_local_starts,
                              int max_lbfgs_iter,
                              double* x_best_out);
+
+/* Like gp_optimize_ei but with an explicit GP_ACQ_SAMPLER_* screening
+ * sampler (unknown values fall back to Sobol). */
+double gp_optimize_ei_sampler(gp_model_t* model,
+                              const double* lb, const double* ub,
+                              double f_best,
+                              int n_candidates, int n_local_starts,
+                              int max_lbfgs_iter,
+                              int sampler,
+                              double* x_best_out);
 
 /* Minimize LCB(x) = mu(x) - kappa*sigma(x) with the same two-phase machinery
  * as gp_optimize_ei. Returns the best (lowest) LCB value found. Combined with

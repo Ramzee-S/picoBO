@@ -272,7 +272,17 @@ Notes for batch use:
   the batch size q to control the refit cadence (e.g. `interval=2*q` = refit
   every second batch); the default (5) with q=4 refits nearly every batch.
 - Fantasy updates inside `suggest_batch`/`suggest(pending=...)` never trigger
-  refits and are rolled back exactly (O(N²) truncate).
+  refits and are rolled back exactly (O(N²) truncate). `suggest(pending=...)`
+  injects all pending fantasies as one block Cholesky update and lowers the
+  EI incumbent to the best fantasy mean (Kriging-Believer semantics), so
+  replacements stay diverse.
+- **Full async loop**: `examples/06_async_pool.py` shows the complete
+  pattern — a process worker pool with variable eval times, instant
+  re-dispatch on every completion via `suggest(pending=...)`, and
+  speculative pre-compute of the next point so dispatch latency is ~zero.
+  Run it with `--compare` to see the throughput gap vs synchronous batch
+  rounds (~1.8× with 4 workers on a heavy-tailed workload, ~80% worker
+  utilization).
 - **Reproducibility:** stochastic strategies derive their seeds from the
   observed data plus an optional `seed=` constructor salt — a run reproduces
   exactly, while study repetitions with different initial designs decorrelate.
@@ -440,8 +450,11 @@ unconstrained use.
 | `kernel` | `"matern52"` | `'rbf'`, `'matern32'`, `'matern52'` |
 | `noise` | `1e-4` | Initial observation-noise variance |
 | `refit_strategy` | `"periodic"` | `'full'`, `'warm'`, `'periodic'`, `'none'`, `'adaptive'` (periodic + early refits on LOO-diagnostic degradation — FAST at loop sizes) |
-| `refit_interval` | `5` | Refit every K-th update (for `'periodic'`; fallback ceiling for `'adaptive'`) |
+| `refit_interval` | `5` | Refit every K-th update (for `'periodic'`; fallback ceiling for `'adaptive'`). `"auto"`: geometric-in-N schedule — interval `= max(5, min(50, N//8))`, i.e. identical to the default at small N, then refit only every ~12% growth of the training set (FAST at larger N, benchmark-validated quality) |
 | `n_restarts` | `3` | L-BFGS restarts for hyperparameter optimization |
+| `n_sobol_candidates` | `2048` | Screening candidates for the C-level acquisition optimizer. `"auto"`: D-scaled `min(2048, max(256, 64·D))` — 1.5–2× faster suggests at D ≤ 10, benchmark-validated quality |
+| `candidate_sampler` | `"sobol"` | Screening sequence: `'sobol'`, `'halton'`, `'uniform'`, `'lhs'`. Sobol validated best; alternatives provided for experimentation |
+| `preset` | `None` | `"fast"` = the benchmark-validated fast configuration (`refit_interval="auto"` + `n_sobol_candidates="auto"`). Explicit non-default values win over the preset. Also accepted by `minimize()` |
 | `optimize_noise` | `True` | Jointly learn noise variance via L-BFGS |
 | `power_transform` | `True` | Yeo-Johnson power transform on targets |
 | `y_standardize` | `True` | Zero-mean, unit-variance target standardization |
@@ -466,6 +479,17 @@ interval)` + `gp.set_adaptive_thresholds(...)`) since the last refit —
 monitoring costs one O(N³) diagnostic per step (sub-ms at N≈100, ~10 ms at
 N≈500), so it is FAST at loop sizes. `tell_batch` advances the counter by the batch size and refits at
 most once per batch.
+
+**Speed knobs** (opt-in, defaults unchanged): profiling shows the
+per-iteration budget splits roughly half/half between the hyperparameter
+refit and the acquisition suggest — and within suggest, the candidate screen
+dominates. `n_sobol_candidates="auto"` shrinks the screen with D
+(1.5–2× faster suggests at D ≤ 10); `refit_interval="auto"` relaxes the refit
+cadence as N grows (pays off for longer runs, N ≳ 100). Both were validated
+on a 5-function × 4-dimension benchmark (50 seeds): no measurable quality
+loss (1.4–1.8× overall at 40–100-eval budgets; 2.6–4.3× at 300-eval budgets,
+where the two compose). Shorthand for the pair:
+`Optimizer(d, preset="fast")` or `minimize(f, d, budget, preset="fast")`.
 
 ## How it works
 

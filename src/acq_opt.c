@@ -24,9 +24,23 @@ extern void sobol_generate(double *X_out, int M, int D, int lda, int offset);
 
 /* ── Halton sequence (kept as option) ────────────────────────── */
 
-static const int HALTON_PRIMES[20] = {
-    2, 3, 5, 7, 11, 13, 17, 19, 23, 29,
-    31, 37, 41, 43, 47, 53, 59, 61, 67, 71
+/* First 128 primes — one base per dimension up to PICOBO_MAX_DIM. (The
+ * old 20-entry table synthesized non-prime bases for dims > 20, giving
+ * degenerate projections.) */
+static const int HALTON_PRIMES[128] = {
+      2,   3,   5,   7,  11,  13,  17,  19,  23,  29,
+     31,  37,  41,  43,  47,  53,  59,  61,  67,  71,
+     73,  79,  83,  89,  97, 101, 103, 107, 109, 113,
+    127, 131, 137, 139, 149, 151, 157, 163, 167, 173,
+    179, 181, 191, 193, 197, 199, 211, 223, 227, 229,
+    233, 239, 241, 251, 257, 263, 269, 271, 277, 281,
+    283, 293, 307, 311, 313, 317, 331, 337, 347, 349,
+    353, 359, 367, 373, 379, 383, 389, 397, 401, 409,
+    419, 421, 431, 433, 439, 443, 449, 457, 461, 463,
+    467, 479, 487, 491, 499, 503, 509, 521, 523, 541,
+    547, 557, 563, 569, 571, 577, 587, 593, 599, 601,
+    607, 613, 617, 619, 631, 641, 643, 647, 653, 659,
+    661, 673, 677, 683, 691, 701, 709, 719
 };
 
 static double halton_value(int index, int base) {
@@ -44,11 +58,50 @@ static double halton_value(int index, int base) {
 static void halton_generate(double *X_out, int M, int D, int lda, int offset) {
     for (int i = 0; i < M; i++) {
         for (int j = 0; j < D; j++) {
-            int base = (j < 20) ? HALTON_PRIMES[j] :
-                       HALTON_PRIMES[j % 20] + (j / 20) * 2;
+            int base = HALTON_PRIMES[j % 128];
             X_out[i + j * lda] = halton_value(i + offset, base);
         }
     }
+}
+
+/* ── Uniform / Latin-hypercube candidates (deterministic) ────────
+ * xorshift64* with fixed seeds: like the Sobol path (fixed offset), the
+ * candidate set is identical on every call — reproducible runs, no
+ * global RNG state, thread-behavior unchanged. */
+
+static inline double xs_next(unsigned long long *s) {
+    unsigned long long x = *s;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *s = x;
+    /* top 53 bits -> [0, 1) */
+    return (double)((x * 2685821657736338717ULL) >> 11) / 9007199254740992.0;
+}
+
+static void uniform_generate(double *X_out, int M, int D, int lda) {
+    unsigned long long s = 0x9E3779B97F4A7C15ULL;
+    for (int j = 0; j < D; j++)
+        for (int i = 0; i < M; i++)
+            X_out[i + j * lda] = xs_next(&s);
+}
+
+static void lhs_generate(double *X_out, int M, int D, int lda) {
+    unsigned long long s = 0xD1B54A32D192ED03ULL;
+    int *perm = (int *)malloc(M * sizeof(int));
+    if (!perm) { uniform_generate(X_out, M, D, lda); return; }
+    for (int j = 0; j < D; j++) {
+        for (int i = 0; i < M; i++) perm[i] = i;
+        for (int i = M - 1; i > 0; i--) {         /* Fisher-Yates */
+            int k = (int)(xs_next(&s) * (i + 1));
+            if (k > i) k = i;
+            int t = perm[i]; perm[i] = perm[k]; perm[k] = t;
+        }
+        /* one jittered point per stratum */
+        for (int i = 0; i < M; i++)
+            X_out[i + j * lda] = (perm[i] + xs_next(&s)) / M;
+    }
+    free(perm);
 }
 
 /* ── Objective descriptor ─────────────────────────────────────── */
@@ -375,19 +428,21 @@ static double acqopt_perturb_single(
 static double optimize_acq(
     gp_model_t *model,
     const double *lb, const double *ub,
-    const acq_obj_t *obj, int use_halton,
+    const acq_obj_t *obj, int sampler,
     int n_candidates, int n_local_starts, int max_lbfgs_iter,
     double *x_best_out
 ) {
     int D = model->D;
     int M = n_candidates;
 
-    /* ── Step 1: Quasi-random candidates ── */
+    /* ── Step 1: Screening candidates (see GP_ACQ_SAMPLER_*) ── */
     double *X_cand = (double *)malloc(M * D * sizeof(double));
-    if (use_halton)
-        halton_generate(X_cand, M, D, M, 0);
-    else
-        sobol_generate(X_cand, M, D, M, 1);
+    switch (sampler) {
+    case GP_ACQ_SAMPLER_HALTON:  halton_generate(X_cand, M, D, M, 0); break;
+    case GP_ACQ_SAMPLER_UNIFORM: uniform_generate(X_cand, M, D, M);   break;
+    case GP_ACQ_SAMPLER_LHS:     lhs_generate(X_cand, M, D, M);       break;
+    default:                     sobol_generate(X_cand, M, D, M, 1);  break;
+    }
 
     /* Scale [0,1] → [lb, ub] */
     for (int j = 0; j < D; j++) {
@@ -406,10 +461,13 @@ static double optimize_acq(
         for (int i = 0; i < M; i++) obj_vals[i] = -obj_vals[i];
     }
 
-    /* ── Step 3: Top-K selection (lowest obj_vals) ── */
+    /* ── Step 3: Top-K selection (lowest obj_vals) ──
+     * K = 0 (screen-only, no refinement) is valid: the loops below run
+     * zero times and the screening argmin is returned as-is. */
     int K = n_local_starts;
     if (K > M) K = M;
-    int *top_idx = (int *)malloc(K * sizeof(int));
+    if (K < 0) K = 0;
+    int *top_idx = (int *)malloc((K > 0 ? K : 1) * sizeof(int));
     for (int k = 0; k < K; k++) {
         double best_val = DBL_MAX;
         int best_i = 0;
@@ -423,10 +481,14 @@ static double optimize_acq(
         top_idx[k] = best_i;
     }
 
-    /* Initialize best from screening */
-    double best_obj = obj_vals[top_idx[0]];
+    /* Initialize best from screening (direct argmin: also correct for K=0,
+     * where top_idx holds no entries) */
+    int scr_best = 0;
+    for (int i = 1; i < M; i++)
+        if (obj_vals[i] < obj_vals[scr_best]) scr_best = i;
+    double best_obj = obj_vals[scr_best];
     for (int j = 0; j < D; j++)
-        x_best_out[j] = X_cand[top_idx[0] + j * M];
+        x_best_out[j] = X_cand[scr_best + j * M];
 
     /* ── Step 4: Multi-start refinement ── */
     double *x_start = (double *)malloc(D * sizeof(double));
@@ -483,7 +545,27 @@ double gp_optimize_ei_halton(
     double *x_best_out
 ) {
     acq_obj_t obj = {0, f_best, 0.0};
-    double best = optimize_acq(model, lb, ub, &obj, 1,
+    double best = optimize_acq(model, lb, ub, &obj, GP_ACQ_SAMPLER_HALTON,
+                               n_candidates, n_local_starts, max_lbfgs_iter,
+                               x_best_out);
+    return -best;
+}
+
+/**
+ * Like gp_optimize_ei but with an explicit screening sampler
+ * (GP_ACQ_SAMPLER_SOBOL / _HALTON / _UNIFORM / _LHS). Unknown values fall
+ * back to Sobol.
+ */
+double gp_optimize_ei_sampler(
+    gp_model_t *model,
+    const double *lb, const double *ub,
+    double f_best,
+    int n_candidates, int n_local_starts, int max_lbfgs_iter,
+    int sampler,
+    double *x_best_out
+) {
+    acq_obj_t obj = {0, f_best, 0.0};
+    double best = optimize_acq(model, lb, ub, &obj, sampler,
                                n_candidates, n_local_starts, max_lbfgs_iter,
                                x_best_out);
     return -best;

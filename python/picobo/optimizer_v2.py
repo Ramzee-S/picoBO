@@ -420,7 +420,8 @@ class OptimizerV2:
 
         This is the intended way to feed back the results of a parallel batch
         (``suggest_batch``): the target transform is applied once, all points
-        enter via rank-1 Cholesky updates in C (O(q N^2) total), and at most
+        enter via ONE block Cholesky update in C (O(q N^2) total, level-3
+        BLAS; single points fall back to a rank-1 update), and at most
         one warm refit runs — instead of the per-point transform + refit
         bookkeeping that q separate :meth:`tell_one` calls would do.
 
@@ -564,8 +565,14 @@ class OptimizerV2:
         n_before = self._gp.n_train
         try:
             mu, _ = self._gp.predict(pending)
-            for x_p, m in zip(pending, mu):
-                self._gp.update(x_p, m)          # mean liar (variance-only)
+            # Mean liar (variance-only): fantasizing the posterior mean leaves
+            # the mean elsewhere unchanged, so injecting all pending points in
+            # one block update is exact — same result as sequential rank-1s.
+            self._gp.update_batch(pending, mu)
+            # KB incumbent: fantasies count as observations for EI's f_best,
+            # otherwise EI stays positive at a pending point whose predicted
+            # mean beats f_best (sigma -> 0 but mu < f_best) and re-picks it.
+            f_best_t = min(f_best_t, float(np.min(mu)))
             return self._optimize_ei(f_best_t, acq=acq, bounds=bounds)
         finally:
             self._gp.truncate(n_before)

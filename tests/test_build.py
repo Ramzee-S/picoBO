@@ -281,6 +281,42 @@ class TestDiagnostics:
         assert grad.shape == theta.shape
         assert np.all(np.isfinite(grad))
 
+    @pytest.mark.parametrize("kernel", ["rbf", "matern32", "matern52"])
+    @pytest.mark.parametrize("D", [8, 19])
+    def test_neg_lml_grad_high_d_finite_difference(self, kernel, D):
+        # High-D FD check: the SIMD gradient contraction processes 4
+        # dimensions per lane plus a scalar tail, so D=8 (full lanes) and
+        # D=19 (lanes + tail) exercise both; the sklearn validation suite
+        # only checks gradients at D=3 (tail only).
+        import warnings
+        from picobo import GP
+        rng = np.random.default_rng(7)
+        X = rng.random((40, D))
+        y = np.sin(3.0 * X[:, 0]) + 0.5 * X[:, -1] ** 2
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            gp = GP(n_dim=D, kernel=kernel, noise=1e-4)
+        gp.fit(X, y, n_restarts=1)
+        # Check away from the fitted optimum (there the gradient is ~0 and
+        # the FD quotient is pure roundoff noise); the shift makes every
+        # component O(1).
+        theta = gp.get_theta()
+        theta += 0.3 * (-1.0) ** np.arange(len(theta))
+        _, grad = gp.neg_lml_grad(theta)
+        # Central differences through a Cholesky carry ~1e-6 absolute noise
+        # (LML is O(100)); a structural gradient bug (wrong bucket fold,
+        # missing symmetry factor) shows up as O(1) relative error, far
+        # above these tolerances.
+        eps = 1e-4
+        for i in range(len(theta)):
+            tp, tm = theta.copy(), theta.copy()
+            tp[i] += eps
+            tm[i] -= eps
+            fd = (gp.neg_lml(tp) - gp.neg_lml(tm)) / (2 * eps)
+            err = abs(grad[i] - fd)
+            assert err < 1e-5 or err / max(abs(grad[i]), abs(fd)) < 1e-3, \
+                f"theta[{i}]: analytic {grad[i]:.6g} vs FD {fd:.6g}"
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # 6. Optimizer (ask/tell BO driver)

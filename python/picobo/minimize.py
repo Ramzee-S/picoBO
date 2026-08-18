@@ -19,7 +19,7 @@ def minimize(objective, d, budget, bounds=None, seed=42,
              n_sobol_candidates=2048, n_local_starts=5, max_lbfgs_iter=20,
              fit_objective="lml", select_by="nlml", warm_restarts=1,
              theta_prior="none", dsp_sigma=1.0,
-             refit_strategy="periodic"):
+             refit_strategy="periodic", preset=None):
     """Run Bayesian Optimization to minimize an objective function.
 
     Parameters
@@ -101,6 +101,7 @@ def minimize(objective, d, budget, bounds=None, seed=42,
         fit_objective=fit_objective, select_by=select_by,
         warm_restarts=warm_restarts,
         theta_prior=theta_prior, dsp_sigma=dsp_sigma,
+        preset=preset,
     )
 
     # Initial design: Sobol

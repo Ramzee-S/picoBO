@@ -583,19 +583,33 @@ class GP:
                                  _ptr(grad))
         return ei, grad
 
-    def optimize_ei(self, lb, ub, f_best, n_candidates=2048,
-                    n_local_starts=5, max_lbfgs_iter=20):
-        """Maximize EI in C (Sobol screening + multi-start L-BFGS-B).
+    #: Screening samplers for :meth:`optimize_ei` (GP_ACQ_SAMPLER_* in C).
+    ACQ_SAMPLERS = {"sobol": 0, "halton": 1, "uniform": 2, "lhs": 3}
 
-        Returns ``(x_best, ei_best)``.
+    def optimize_ei(self, lb, ub, f_best, n_candidates=2048,
+                    n_local_starts=5, max_lbfgs_iter=20, sampler="sobol"):
+        """Maximize EI in C (candidate screening + multi-start L-BFGS-B).
+
+        ``sampler`` picks the screening sequence ('sobol' default, 'halton',
+        'uniform', 'lhs'); all are deterministic — the candidate set is the
+        same on every call. ``n_local_starts=0`` returns the screening
+        argmin (no refinement). Returns ``(x_best, ei_best)``.
         """
         lb = np.ascontiguousarray(lb, dtype=np.float64)
         ub = np.ascontiguousarray(ub, dtype=np.float64)
         x_best = np.empty(self._n_dim, dtype=np.float64)
-        val = _c.gp_optimize_ei(self._ptr, _ptr(lb), _ptr(ub),
-                                c_double(float(f_best)),
-                                c_int(n_candidates), c_int(n_local_starts),
-                                c_int(max_lbfgs_iter), _ptr(x_best))
+        try:
+            samp = self.ACQ_SAMPLERS[sampler]
+        except KeyError:
+            raise ValueError(
+                f"sampler must be one of {sorted(self.ACQ_SAMPLERS)}, "
+                f"got {sampler!r}") from None
+        val = _c.gp_optimize_ei_sampler(self._ptr, _ptr(lb), _ptr(ub),
+                                        c_double(float(f_best)),
+                                        c_int(n_candidates),
+                                        c_int(n_local_starts),
+                                        c_int(max_lbfgs_iter), c_int(samp),
+                                        _ptr(x_best))
         return x_best, val
 
     def optimize_lcb(self, lb, ub, kappa=2.0, n_candidates=2048,
