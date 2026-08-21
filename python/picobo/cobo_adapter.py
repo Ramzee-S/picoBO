@@ -48,7 +48,7 @@ except ImportError:
 from .engine import GP
 
 try:
-    from ._lib import _lib as _lib2, c_int, c_double, c_double_p
+    from ._lib import _lib as _lib2, c_int
     _HAS_C_EXT = True
 except (ImportError, OSError):
     _HAS_C_EXT = False
@@ -154,13 +154,11 @@ class PicoBOSurrogate(SurrogateModel):
         x_best = np.empty(d, dtype=np.float64)
 
         if _HAS_C_EXT:
-            _lib2.gp_optimize_ei(
-                self._gp._ptr,
-                lb.ctypes.data_as(c_double_p),
-                ub.ctypes.data_as(c_double_p),
-                c_double(f_best),
-                c_int(n_candidates), c_int(n_starts), c_int(max_iter),
-                x_best.ctypes.data_as(c_double_p))
+            # Routed through GP.optimize_ei (not the raw ctypes symbol) so
+            # the fit-failed guard, validation, and NAN translation apply.
+            x_best, _ = self._gp.optimize_ei(
+                lb, ub, f_best, n_candidates=n_candidates,
+                n_local_starts=n_starts, max_lbfgs_iter=max_iter)
         else:
             X_cand = np.random.rand(n_candidates, d)
             X_cand = lb + X_cand * (ub - lb)

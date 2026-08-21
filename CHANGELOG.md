@@ -4,7 +4,113 @@ All notable changes to picoBO are documented here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 semantic versioning.
 
-## [Unreleased]
+## [0.4.0.12] - 2026-08-21
+
+Post-0.4.0.11 follow-ups from a second review pass.
+
+### Fixed
+- **Native out-of-bounds write in the GP likelihood diagnostics (affects
+  released 0.4.0.11 and earlier).** `GP.neg_lml`, `GP.neg_lml_grad`,
+  `GP.neg_lpl`, and `GP.neg_lpl_grad` passed caller-provided theta arrays to C
+  without validating their length against the model's `n_theta`. The scalar
+  variants could read past an undersized array; the gradient variants allocated
+  only `len(theta)` output elements while the C routine writes `n_theta`
+  doubles — heap corruption reachable from public Python methods with ordinary
+  NumPy input (typically a delayed `corrupted size vs. prev_size` abort). All
+  four now enforce exact-length, finite, contiguous-float64 theta via the
+  shared validator and allocate `n_theta`-sized gradients. Regression tests
+  cover the malformed-input matrix and run in the ASan/UBSan CI job. Found by
+  a follow-up external review.
+
+### Changed
+- **Scalar numeric-domain validation at the Python boundary.** Variances and
+  scales (`GP(noise=)`, `set_noise`, `set_dsp_prior`), theta-bound ordering
+  (`set_theta_bounds` now rejects `upper < lower`), counts (`n_restarts`,
+  refit `interval`, `n_candidates`, `n_local_starts`, `max_lbfgs_iter`), and
+  acquisition scalars (`f_best`, `kappa`) are validated (finite / sign /
+  integer) before reaching C, raising `ValueError` instead of producing
+  misleading numerics. `n_restarts=0` remains accepted (C clamps it to 1).
+  All checks are once-per-call; no hot-path cost.
+- **Native allocation checks in the acquisition optimizer.** The C driver
+  behind `optimize_ei`/`optimize_lcb` now guards `M > 0`, `D > 0` and
+  candidate-buffer size overflow, and checks every allocation. Invalid
+  arguments or allocation failure return NAN through the C API (documented in
+  `picobo.h`), which the Python wrappers translate to `MemoryError`; an
+  L-BFGS-B workspace allocation failure degrades gracefully to the screening
+  result. The C API remains reachable by internal callers, so these checks no
+  longer rely on Python-side validation alone.
+- **One consistent error policy on numerical fit failure.** A `fit`, `fit_warm`,
+  `fit_adaptive`, `update`, or `update_batch` that hits the C Cholesky failure
+  sentinel now uniformly warns (`RuntimeWarning`) and marks the model unusable;
+  any subsequent `predict`/`predict_mean`/`predict_full_cov`, `acquisition_*`,
+  `ei_value_grad`, or `optimize_ei`/`optimize_lcb` call raises `RuntimeError`
+  until a successful re-fit, instead of returning plausible-looking garbage.
+  Previously only `fit` warned and the poisoned model was silently usable. The
+  full policy is documented in `API_STABILITY.md`. A never-fitted model is
+  unaffected. (11 new regression tests.)
+
+### Packaging
+- **Lean binary install.** Redistributable wheels vendor OpenBLAS, so the
+  `scipy-openblas32` runtime dependency is stripped from the built wheels'
+  metadata (the sdist keeps it for source installs) — `pip install picobo` from
+  a wheel no longer pulls a redundant ~30 MB OpenBLAS.
+
+### Fixed (second batch)
+- **`Optimizer`/`OptimizerV2`/`PicoBOSurrogate` EI fast paths bypassed the GP
+  wrapper.** All three called `gp_optimize_ei*` through the raw ctypes symbol
+  with the model pointer, skipping the fit-failed guard (a numerically failed
+  model silently returned garbage suggestions), input validation, and the NAN
+  sentinel translation. They now route through `GP.optimize_ei` — the same C
+  call; the added checks are O(D) per suggest.
+- **`theta_ensemble` left the GP at a perturbed theta.** The Laplace Hessian
+  probe evaluates `neg_lml_grad` at `theta_mle + eps`, which writes theta into
+  the model; predictions between `tell()` and the next `suggest()` used that
+  perturbed state. The MLE state is now restored after the probe loop.
+
+### Changed (second batch)
+- **Allocation failure during fit/update now raises `MemoryError`.** The C
+  layer returns a distinct sentinel (`GP_FIT_FAIL_NOMEM`, `-2e20`) when it
+  cannot grow the model — previously indistinguishable from a Cholesky
+  failure. Since the C layer leaves the previous fit unchanged on OOM, Python
+  raises `MemoryError` without poisoning the model (the sticky-failure flag is
+  untouched), matching the documented policy in `API_STABILITY.md`.
+
+### Tests
+- **New `tests/test_optimizer_v3.py` (57 tests): `optimizer.py` coverage 59%
+  → 89%** (package total 77% → 87%). Covers constructor validation, preset
+  semantics, auto schedules, all refit strategies (tell/tell_one/tell_batch),
+  all seven acquisition strategies, bounds edge cases, pending-point rollback,
+  batch liars, transform round-trips, experimental-flag smoke tests, seed
+  determinism, and failed-fit recovery.
+- Subprocess crash-isolation regression test: the exact malformed call that
+  corrupted the heap in v0.4.0.11 is replayed in an isolated subprocess, so a
+  future native-crash regression fails one pinned test instead of killing the
+  test runner.
+
+### CI / build
+- Dropped the dead `bench_gp` CMake target (its source never existed) and
+  stopped compiling the native C test executables during wheel builds.
+- Coverage floor: the Python 3.12 CI job enforces `--cov-fail-under=85`.
+- New lint job (ruff, `E9` + pyflakes `F` only — real defects, not style);
+  the codebase was cleaned to pass it (unused imports/variables removed).
+- **The exact uploaded wheel is now validated.** The metadata strip above
+  modifies wheels after cibuildwheel's test step, so the wheels workflow gained
+  a post-strip validation stage: `twine check` on every wheel, a
+  METADATA assertion that `scipy-openblas32` is gone, and a clean-venv install
+  of the stripped wheel that verifies the vendored BLAS resolves
+  (`verify_numerics`) and passes the full pytest + sklearn suites.
+- Ordinary CI now also runs Python 3.11 and 3.13 (previously wheel-build-only
+  coverage), so interpreter-specific breakage surfaces before a release.
+- Bumped GitHub actions off deprecated Node runtimes: `checkout` v4→v7,
+  `setup-python` v5→v7, `upload-artifact` v4→v7, `download-artifact` v4→v8.
+  (`cibuildwheel` stays pinned at v2.21; upgrading it changes build defaults
+  and should be validated separately.)
+
+### Docs
+- Package docstring no longer claims "the whole BO loop runs in C"; aligned
+  with the README's accurate description (compute-heavy work in C, Python
+  orchestration). `picobo.h` and the README now state conspicuously that the
+  C API is internal/unsupported. Fixed a README typo ("reccomended").
 
 ## [0.4.0.11] - 2026-08-18
 

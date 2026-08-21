@@ -582,7 +582,6 @@ heading("G. Fixed Per-Point Noise Tests (validated against sklearn alpha)")
 
 
 def run_fixed_noise_tests():
-    from sklearn.gaussian_process import GaussianProcessRegressor
 
     for kernel_name in KERNELS:
         for N, D in [(20, 2), (50, 5)]:

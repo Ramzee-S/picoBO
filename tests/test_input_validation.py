@@ -13,7 +13,6 @@ Python boundary, never reach C. Run with: pytest tests/test_input_validation.py 
 import numpy as np
 import pytest
 
-import picobo
 from picobo.engine import GP
 
 
@@ -151,6 +150,190 @@ def test_set_prior_rejects_nonpositive_var(fitted_gp):
         fitted_gp.set_prior(np.zeros(n), np.zeros(n))
 
 
+# ── Likelihood diagnostics: theta length must match n_theta ──────────────
+# Before v0.4.0.12 these four methods trusted len(theta): the scalar variants
+# read past an undersized array in C, and the grad variants allocated
+# len(theta) elements while C wrote n_theta — a native out-of-bounds WRITE
+# (heap corruption, delayed abort) reachable from public Python methods.
+
+DIAG_SCALAR = ["neg_lml", "neg_lpl"]
+DIAG_GRAD = ["neg_lml_grad", "neg_lpl_grad"]
+
+
+@pytest.mark.parametrize("method", DIAG_SCALAR + DIAG_GRAD)
+@pytest.mark.parametrize("delta", [-1, +1])
+def test_diagnostics_reject_wrong_length_theta(fitted_gp, method, delta):
+    n = fitted_gp.n_theta
+    with pytest.raises(ValueError, match="n_theta"):
+        getattr(fitted_gp, method)(np.zeros(n + delta))
+
+
+@pytest.mark.parametrize("method", DIAG_SCALAR + DIAG_GRAD)
+def test_diagnostics_reject_empty_and_scalar_theta(fitted_gp, method):
+    with pytest.raises(ValueError, match="n_theta"):
+        getattr(fitted_gp, method)(np.empty(0))
+    with pytest.raises(ValueError, match="n_theta"):
+        getattr(fitted_gp, method)(0.0)
+
+
+@pytest.mark.parametrize("method", DIAG_SCALAR + DIAG_GRAD)
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_diagnostics_reject_non_finite_theta(fitted_gp, method, bad):
+    theta = np.zeros(fitted_gp.n_theta)
+    theta[-1] = bad
+    with pytest.raises(ValueError, match="non-finite"):
+        getattr(fitted_gp, method)(theta)
+
+
+@pytest.mark.parametrize("method", DIAG_GRAD)
+def test_diagnostics_grad_has_n_theta_elements(fitted_gp, method):
+    val, grad = getattr(fitted_gp, method)(np.zeros(fitted_gp.n_theta))
+    assert np.isfinite(val)
+    assert grad.shape == (fitted_gp.n_theta,)
+    assert np.all(np.isfinite(grad))
+
+
+@pytest.mark.parametrize("method", DIAG_SCALAR + DIAG_GRAD)
+def test_diagnostics_accept_convertible_theta(fitted_gp, method):
+    """int / float32 / non-contiguous / 2-D inputs of the right size convert."""
+    n = fitted_gp.n_theta
+    ref = getattr(fitted_gp, method)(np.zeros(n))
+    for theta in (np.zeros(n, dtype=np.int64),
+                  np.zeros(n, dtype=np.float32),
+                  np.zeros(2 * n)[::2],
+                  np.zeros((1, n))):
+        out = getattr(fitted_gp, method)(theta)
+        if method in DIAG_GRAD:
+            assert out[0] == ref[0]
+            np.testing.assert_array_equal(out[1], ref[1])
+        else:
+            assert out == ref
+
+
+# ── Subprocess crash isolation ───────────────────────────────────────────
+# The v0.4.0.11 diagnostic-method defect corrupted the heap and aborted the
+# interpreter LATER (exit 134, "corrupted size vs. prev_size") — inside a
+# shared test runner that reads as an unexplained runner death. This test
+# replays the exact malformed call in an isolated subprocess and asserts it
+# now exits cleanly with a ValueError; if a future regression reintroduces a
+# native crash, the failure is pinned to this test instead of killing pytest.
+
+def test_undersized_theta_is_safe_in_subprocess():
+    import subprocess
+    import sys
+    code = (
+        "import numpy as np\n"
+        "from picobo.engine import GP\n"
+        "X = np.random.default_rng(0).random((25, 3))\n"
+        "gp = GP(3)\n"
+        "gp.fit(X, np.sum((X - 0.5) ** 2, axis=1), n_restarts=1)\n"
+        "for m in ('neg_lml', 'neg_lml_grad', 'neg_lpl', 'neg_lpl_grad'):\n"
+        "    try:\n"
+        "        getattr(gp, m)(np.zeros(1))\n"
+        "        raise SystemExit(f'{m}: no exception')\n"
+        "    except ValueError:\n"
+        "        pass\n"
+        "print('OK')\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code],
+                         capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, (
+        f"subprocess exited {res.returncode} (native crash?):\n"
+        f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+    assert "OK" in res.stdout
+
+
+# ── Scalar numeric domains (v0.4.0.12) ───────────────────────────────────
+# Variances/scales must be finite (and >= 0 or > 0), counts must be positive
+# integers: several of these scalars flow into native allocation sizes and
+# loop bounds, and invalid values previously produced misleading numerics
+# instead of an immediate error.
+
+def test_constructor_rejects_bad_noise():
+    for bad in (-1.0, np.nan, np.inf):
+        with pytest.raises(ValueError, match="noise"):
+            GP(3, noise=bad)
+
+
+def test_set_noise_rejects_bad_values(fitted_gp):
+    for bad in (-1e-9, np.nan, -np.inf):
+        with pytest.raises(ValueError, match="noise_var"):
+            fitted_gp.set_noise(bad)
+    fitted_gp.set_noise(0.0)  # zero variance is a supported (noise-free) case
+    fitted_gp.set_noise(1e-6)
+
+
+def test_set_theta_bounds_rejects_inverted(fitted_gp):
+    n = fitted_gp.n_theta
+    with pytest.raises(ValueError, match="upper bound"):
+        fitted_gp.set_theta_bounds(np.full(n, 3.0), np.full(n, -3.0))
+
+
+def test_set_dsp_prior_rejects_nonpositive_sigma(fitted_gp):
+    for bad in (0.0, -1.0, np.nan):
+        with pytest.raises(ValueError, match="sigma"):
+            fitted_gp.set_dsp_prior(bad)
+
+
+@pytest.mark.parametrize("method", ["fit", "fit_adaptive", "fit_warm"])
+@pytest.mark.parametrize("bad", [-3, 2.5])
+def test_fit_rejects_bad_n_restarts(fitted_gp, rng, method, bad):
+    # n_restarts=0 stays valid for backward compatibility (C clamps it to 1).
+    X = rng.random((10, 3))
+    y = X.sum(axis=1)
+    with pytest.raises(ValueError, match="n_restarts"):
+        getattr(fitted_gp, method)(X, y, n_restarts=bad)
+
+
+def test_set_warm_restarts_rejects_negative(fitted_gp):
+    with pytest.raises(ValueError, match="n_restarts"):
+        fitted_gp.set_warm_restarts(-1)
+
+
+def test_set_refit_strategy_rejects_bad_interval(fitted_gp):
+    for bad in (0, -5, 1.5):
+        with pytest.raises(ValueError, match="interval"):
+            fitted_gp.set_refit_strategy("periodic", interval=bad)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"n_candidates": 0}, {"n_candidates": -8}, {"n_candidates": 2.5},
+    {"n_local_starts": -1}, {"max_lbfgs_iter": -1},
+])
+def test_optimize_rejects_bad_counts(fitted_gp, kwargs):
+    lb, ub = np.zeros(3), np.ones(3)
+    with pytest.raises(ValueError):
+        fitted_gp.optimize_ei(lb, ub, f_best=0.5, **kwargs)
+    with pytest.raises(ValueError):
+        fitted_gp.optimize_lcb(lb, ub, **kwargs)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_acquisition_rejects_non_finite_scalar_params(fitted_gp, bad):
+    lb, ub = np.zeros(3), np.ones(3)
+    Xc = np.full((2, 3), 0.5)
+    with pytest.raises(ValueError, match="f_best"):
+        fitted_gp.optimize_ei(lb, ub, f_best=bad)
+    with pytest.raises(ValueError, match="kappa"):
+        fitted_gp.optimize_lcb(lb, ub, kappa=bad)
+    with pytest.raises(ValueError, match="f_best"):
+        fitted_gp.acquisition_ei(Xc, bad)
+    with pytest.raises(ValueError, match="kappa"):
+        fitted_gp.acquisition_lcb(Xc, kappa=bad)
+    with pytest.raises(ValueError, match="f_best"):
+        fitted_gp.acquisition_pi(Xc, bad)
+    with pytest.raises(ValueError, match="f_best"):
+        fitted_gp.ei_value_grad(np.full(3, 0.5), bad)
+
+
+def test_optimize_screen_only_still_works(fitted_gp):
+    """n_local_starts=0 / max_lbfgs_iter=0 stay valid (screen-only modes)."""
+    lb, ub = np.zeros(3), np.ones(3)
+    x, val = fitted_gp.optimize_ei(lb, ub, f_best=0.5, n_candidates=64,
+                                   n_local_starts=0, max_lbfgs_iter=0)
+    assert x.shape == (3,) and np.isfinite(val)
+
+
 # ── Constructor: no silent fallbacks ─────────────────────────────────────
 
 def test_unknown_kernel_raises():
@@ -166,3 +349,70 @@ def test_unknown_ard_mode_raises():
 def test_set_ard_mode_rejects_out_of_range_group(fitted_gp):
     with pytest.raises(ValueError, match="out of range"):
         fitted_gp.set_ard_mode("grouped", groups=[[0, 1], [2, 9]])  # 9 >= n_dim
+
+
+# ── Consistent error policy on numerical fit/update failure ──────────────
+# A fit/update that hits the C Cholesky sentinel leaves the model unusable.
+# Policy (v0.4.0.11): such a failure warns and marks the model failed; any
+# later predict/acquisition call raises RuntimeError until a successful (re)fit.
+
+def test_record_fit_result_oom_sentinel_raises_without_poisoning(fitted_gp):
+    """-2e20 (GP_FIT_FAIL_NOMEM) means the C layer could not grow the model
+    and left the previous fit unchanged: MemoryError, model stays usable."""
+    with pytest.raises(MemoryError, match="unchanged"):
+        fitted_gp._record_fit_result(GP._FIT_OOM_SENTINEL, "fit")
+    assert fitted_gp._fit_failed is False
+    mean, _ = fitted_gp.predict(np.full((1, 3), 0.5))  # still usable
+    assert np.isfinite(mean[0])
+
+
+def test_record_fit_result_marks_and_warns_on_sentinel(fitted_gp):
+    # A good value keeps the model usable and clears the flag.
+    fitted_gp._record_fit_result(1.5, "fit")
+    assert fitted_gp._fit_failed is False
+    # The sentinel (and any non-finite value) marks failure and warns.
+    for bad in (GP._FIT_FAIL_SENTINEL, GP._FIT_FAIL_SENTINEL - 1.0,
+                float("nan"), float("-inf")):
+        with pytest.warns(RuntimeWarning, match="Cholesky"):
+            fitted_gp._record_fit_result(bad, "fit")
+        assert fitted_gp._fit_failed is True
+        # Reset for the next iteration.
+        fitted_gp._record_fit_result(1.0, "fit")
+
+
+PREDICT_AND_ACQ = PREDICT_METHODS + ACQ_METHODS + ["ei_value_grad",
+                                                   "optimize_ei", "optimize_lcb"]
+
+
+@pytest.mark.parametrize("method", PREDICT_AND_ACQ)
+def test_use_after_failed_fit_raises(fitted_gp, rng, method):
+    """After a failed fit/update, using the model must raise, not return garbage."""
+    fitted_gp._fit_failed = True
+    D = fitted_gp._n_dim
+    Xc = rng.random((5, D))
+    calls = {
+        "predict": lambda: fitted_gp.predict(Xc),
+        "predict_mean": lambda: fitted_gp.predict_mean(Xc),
+        "predict_full_cov": lambda: fitted_gp.predict_full_cov(Xc),
+        "acquisition_ei": lambda: fitted_gp.acquisition_ei(Xc, 0.0),
+        "acquisition_lcb": lambda: fitted_gp.acquisition_lcb(Xc, 2.0),
+        "acquisition_pi": lambda: fitted_gp.acquisition_pi(Xc, 0.0),
+        "ei_value_grad": lambda: fitted_gp.ei_value_grad(Xc[0], 0.0),
+        "optimize_ei": lambda: fitted_gp.optimize_ei(np.zeros(D), np.ones(D), 0.0),
+        "optimize_lcb": lambda: fitted_gp.optimize_lcb(np.zeros(D), np.ones(D)),
+    }
+    with pytest.raises(RuntimeError, match="failed numerically"):
+        calls[method]()
+
+
+def test_successful_refit_clears_failed_state(fitted_gp, rng):
+    """A successful (re)fit recovers a model previously marked failed."""
+    fitted_gp._fit_failed = True
+    D = fitted_gp._n_dim
+    X = rng.random((20, D))
+    y = np.sum(X, axis=1)
+    lml = fitted_gp.fit(X, y, n_restarts=1)
+    assert np.isfinite(lml)
+    assert fitted_gp._fit_failed is False
+    mean, std = fitted_gp.predict(rng.random((3, D)))  # no longer raises
+    assert np.all(np.isfinite(mean)) and np.all(np.isfinite(std))

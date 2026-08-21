@@ -35,8 +35,8 @@ class TestLibraryLoad:
     """Verify the C shared library loads and basic ctypes bindings work."""
 
     def test_import_picobo(self):
-        from picobo import (GP, Optimizer, OptimizerV2, minimize,
-                            PicoBOSurrogate, __version__)
+        from picobo import (GP, Optimizer, OptimizerV2, minimize,  # noqa: F401
+                            PicoBOSurrogate, __version__)  # noqa: F401
         # Version-agnostic: must match pyproject.toml when available (repo
         # checkout), and always look like a version string — a hard-coded
         # literal here broke on every release bump.
@@ -511,7 +511,7 @@ class TestRobustness:
         X = np.random.rand(20, 2)
         y = np.ones(20) * 3.0
         gp = GP(n_dim=2, kernel="matern52", noise=1e-6)
-        lml = gp.fit(X, y, n_restarts=1)
+        gp.fit(X, y, n_restarts=1)
         mu, std = gp.predict(X[:5])
         np.testing.assert_allclose(mu, 3.0, atol=0.1)
 

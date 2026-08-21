@@ -15,10 +15,9 @@ import zlib
 import numpy as np
 
 from .engine import GP
-from . import _lib as _picobo_lib
 
 try:
-    from . import _lib as _lib2
+    from . import _lib  # noqa: F401 -- availability probe for the C fast path
     _HAS_C_EXT = True
 except (ImportError, OSError):
     _HAS_C_EXT = False
@@ -588,17 +587,15 @@ class OptimizerV2:
         x_best = np.empty(d, dtype=np.float64)
 
         if _HAS_C_EXT and acq == "ei":
-            # All-in-C: Halton screening + multi-start L-BFGS
-            _lib2._lib2.gp_optimize_ei(
-                self._gp._ptr,
-                lb.ctypes.data_as(_lib2.c_double_p),
-                ub.ctypes.data_as(_lib2.c_double_p),
-                _lib2.c_double(f_best_t),
-                _lib2.c_int(self._n_sobol_candidates),
-                _lib2.c_int(self._n_local_starts),
-                _lib2.c_int(self._max_local_iters),
-                x_best.ctypes.data_as(_lib2.c_double_p),
-            )
+            # All-in-C: screening + multi-start L-BFGS. Routed through
+            # GP.optimize_ei (not the raw ctypes symbol) so the fit-failed
+            # guard, bounds/scalar validation, and the C NAN sentinel
+            # translation apply; the checks are O(D) per call.
+            x_best, _ = self._gp.optimize_ei(
+                lb, ub, f_best_t,
+                n_candidates=self._n_sobol_candidates,
+                n_local_starts=self._n_local_starts,
+                max_lbfgs_iter=self._max_local_iters)
         else:
             # Fallback: batch evaluation in C, selection in Python
             X_cand = np.random.rand(self._n_sobol_candidates, d)

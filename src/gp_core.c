@@ -945,7 +945,7 @@ gp_fit(gp_model_t* model,
 
     /* Ensure capacity for N points */
     if (picobo_ensure_capacity(model, N) != 0)
-        return -1e20;   /* out of memory; model unchanged (fit-fail sentinel) */
+        return GP_FIT_FAIL_NOMEM;   /* out of memory; model unchanged */
 
     const int N_alloc = model->N_alloc;
 
@@ -1066,7 +1066,7 @@ gp_fit_warm_restarts(gp_model_t* model,
 
     /* Ensure capacity for N points */
     if (picobo_ensure_capacity(model, N) != 0)
-        return -1e20;   /* out of memory; model unchanged (fit-fail sentinel) */
+        return GP_FIT_FAIL_NOMEM;   /* out of memory; model unchanged */
 
     const int N_alloc = model->N_alloc;
 
@@ -1275,7 +1275,7 @@ gp_update_noisy(gp_model_t* model, const double* x_new, double y_new,
 
     /* Ensure capacity for one more point */
     if (picobo_ensure_capacity(model, N_new) != 0)
-        return -1e20;   /* out of memory; model unchanged (update-fail sentinel) */
+        return GP_FIT_FAIL_NOMEM;   /* out of memory; model unchanged */
 
     const int N_alloc = model->N_alloc;
 
@@ -1440,7 +1440,7 @@ gp_update_batch_noisy(gp_model_t* model,
     const int N_old = model->N;
     const int N_new = N_old + B;
     if (picobo_ensure_capacity(model, N_new) != 0)
-        return -1e20;   /* out of memory; model unchanged (update-fail sentinel) */
+        return GP_FIT_FAIL_NOMEM;   /* out of memory; model unchanged */
     const int N_alloc = model->N_alloc;
 
     /* Record the appended points' fixed per-point noise terms */

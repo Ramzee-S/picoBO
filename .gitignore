@@ -1,5 +1,6 @@
 # Build artifacts
 build/
+build_prof/
 _skbuild/
 wheelhouse/
 *.o

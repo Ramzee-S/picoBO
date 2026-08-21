@@ -1,8 +1,9 @@
 """picoBO — a small, fast C/LAPACK engine for Bayesian optimization.
 
-The whole BO loop runs in C: kernels, Cholesky with rank-1 updates,
-L-BFGS-B hyperparameter optimization, and acquisition optimization, with
-no Python in the hot path.
+The compute-heavy work runs in C: kernels, Cholesky with rank-1 updates,
+L-BFGS-B hyperparameter optimization, and acquisition optimization. The
+Python layer orchestrates the loop and handles transforms/validation, so
+the O(N^2)-O(N^3) linear algebra that dominates small-budget BO stays in C.
 
 Quick start:
     import picobo
@@ -42,7 +43,7 @@ from .pathwise import PathwiseSampler
 from ._selftest import verify_numerics
 from ._threads import set_blas_threads, get_blas_threads
 
-__version__ = "0.4.0.11"
+__version__ = "0.4.0.12"
 __all__ = [
     "GP",
     "fit_auto",

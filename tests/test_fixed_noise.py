@@ -47,7 +47,7 @@ def fit_fixed(X, y, nv=None, **kw):
 
 def test_matches_sklearn_alpha_array(data):
     """Posterior mean/std and LML match sklearn's per-point alpha exactly."""
-    sklearn = pytest.importorskip("sklearn")
+    pytest.importorskip("sklearn")
     from sklearn.gaussian_process import GaussianProcessRegressor
     from sklearn.gaussian_process.kernels import RBF, ConstantKernel
 

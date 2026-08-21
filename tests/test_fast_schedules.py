@@ -244,7 +244,6 @@ def test_minimize_forwards_preset():
 
 def test_fast_options_mini_bo_loop():
     d = 2
-    rng = np.random.default_rng(20)
     opt = Optimizer(d, n_restarts=2, refit_interval="auto",
                     n_sobol_candidates="auto", candidate_sampler="lhs",
                     seed=0)

@@ -19,6 +19,7 @@ def _load_lib():
         "Windows": ".dll",
     }.get(platform.system(), ".so")
 
+
     pkg_dir = Path(__file__).parent
     lib_name = f"libpicobo{suffix}"
     candidates = [
@@ -295,5 +296,6 @@ _lib.gp_optimize_noise.restype = c_double
 # gp_optimize_noise_fast
 _lib.gp_optimize_noise_fast.argtypes = [c_void_p]
 _lib.gp_optimize_noise_fast.restype = c_double
+
 
 _lib2 = _lib

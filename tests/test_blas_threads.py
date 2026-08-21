@@ -1,7 +1,6 @@
 """Tests for size-aware BLAS thread control (picobo._threads)."""
 import importlib
 import os
-import sys
 
 import numpy as np
 import pytest

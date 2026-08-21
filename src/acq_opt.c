@@ -15,6 +15,7 @@
 #include "picobo_internal.h"
 #include "simd_ops.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <float.h>
@@ -337,6 +338,12 @@ static double acqopt_lbfgsb_single(
     int lwa = 2 * m * n + 5 * n + 11 * m * m + 8 * m;
     double *wa = (double *)calloc(lwa, sizeof(double));
     int *iwa   = (int *)calloc(3 * n, sizeof(int));
+    if (!nbd || !lo || !up || !g || !wa || !iwa) {
+        /* Skip refinement on allocation failure: +inf never beats the
+         * screening result, so the caller keeps its argmin unchanged. */
+        free(nbd); free(lo); free(up); free(g); free(wa); free(iwa);
+        return INFINITY;
+    }
     char task[61], csave[61];
     int lsave[4], isave[44];
     double dsave[29];
@@ -435,8 +442,22 @@ static double optimize_acq(
     int D = model->D;
     int M = n_candidates;
 
+    /* Guard argument domains and allocation results: this entry point is
+     * reachable through the C API, so Python-side validation alone is not
+     * enough. NAN signals invalid arguments or allocation failure
+     * (x_best_out is left untouched); no finite acquisition value is NAN. */
+    if (M <= 0 || D <= 0 ||
+        (size_t)M > SIZE_MAX / sizeof(double) / (size_t)D)
+        return NAN;
+
+    double *X_cand   = (double *)malloc((size_t)M * (size_t)D * sizeof(double));
+    double *obj_vals = (double *)malloc((size_t)M * sizeof(double));
+    if (!X_cand || !obj_vals) {
+        free(X_cand); free(obj_vals);
+        return NAN;
+    }
+
     /* ── Step 1: Screening candidates (see GP_ACQ_SAMPLER_*) ── */
-    double *X_cand = (double *)malloc(M * D * sizeof(double));
     switch (sampler) {
     case GP_ACQ_SAMPLER_HALTON:  halton_generate(X_cand, M, D, M, 0); break;
     case GP_ACQ_SAMPLER_UNIFORM: uniform_generate(X_cand, M, D, M);   break;
@@ -453,7 +474,6 @@ static double optimize_acq(
     }
 
     /* ── Step 2: Batch evaluation (obj_vals: smaller = better) ── */
-    double *obj_vals = (double *)malloc(M * sizeof(double));
     if (obj->is_lcb) {
         gp_acquisition_lcb(model, X_cand, M, obj->kappa, obj_vals);
     } else {
@@ -467,7 +487,11 @@ static double optimize_acq(
     int K = n_local_starts;
     if (K > M) K = M;
     if (K < 0) K = 0;
-    int *top_idx = (int *)malloc((K > 0 ? K : 1) * sizeof(int));
+    int *top_idx = (int *)malloc((size_t)(K > 0 ? K : 1) * sizeof(int));
+    if (!top_idx) {
+        free(X_cand); free(obj_vals);
+        return NAN;
+    }
     for (int k = 0; k < K; k++) {
         double best_val = DBL_MAX;
         int best_i = 0;
@@ -491,7 +515,12 @@ static double optimize_acq(
         x_best_out[j] = X_cand[scr_best + j * M];
 
     /* ── Step 4: Multi-start refinement ── */
-    double *x_start = (double *)malloc(D * sizeof(double));
+    double *x_start = (double *)malloc((size_t)D * sizeof(double));
+    if (!x_start) {
+        /* Screening argmin is already in x_best_out — return it. */
+        free(X_cand); free(obj_vals); free(top_idx);
+        return best_obj;
+    }
     for (int k = 0; k < K; k++) {
         int idx = top_idx[k];
         for (int j = 0; j < D; j++)

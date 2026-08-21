@@ -34,10 +34,69 @@ jobs:
       matrix:
         os: [ubuntu-latest]   # macOS/Windows can be added once validated
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
       - name: Build wheels
         uses: pypa/cibuildwheel@v2.21
-      - uses: actions/upload-artifact@v4
+
+      - name: Drop redundant scipy-openblas32 runtime dep from wheels
+        # Wheels vendor OpenBLAS: auditwheel bundles libscipy_openblas into
+        # picobo.libs/ and rewrites libpicobo.so's RPATH to it, so the
+        # scipy-openblas32 *package* is never loaded from an installed wheel.
+        # pyproject must still declare it (SOURCE installs link the sibling
+        # scipy_openblas32 package via an $ORIGIN RPATH), so strip that single
+        # Requires-Dist line from the built WHEELS only — the sdist keeps it —
+        # so `pip install picobo` from a wheel doesn't pull a redundant ~30 MB
+        # OpenBLAS. `wheel pack` regenerates RECORD, keeping the wheel valid.
+        run: |
+          python -m pip install --quiet wheel
+          shopt -s nullglob
+          mkdir -p wheelhouse_stripped
+          for whl in wheelhouse/*.whl; do
+            tmp="$(mktemp -d)"
+            python -m wheel unpack --dest "$tmp" "$whl"
+            meta="$(find "$tmp" -name METADATA)"
+            grep -v -i '^Requires-Dist: scipy-openblas32' "$meta" > "$meta.tmp"
+            mv "$meta.tmp" "$meta"
+            python -m wheel pack --dest-dir wheelhouse_stripped "$tmp"/*/
+            rm -rf "$tmp"
+          done
+          rm -f wheelhouse/*.whl
+          mv wheelhouse_stripped/*.whl wheelhouse/
+          echo "Wheels after stripping the redundant BLAS dep:"
+          ls -la wheelhouse/
+
+      - name: Validate stripped wheels
+        # cibuildwheel tested the wheels BEFORE the metadata strip above, so
+        # the artifacts that actually get uploaded must be re-validated:
+        # twine-check every wheel, then install the runner-Python (cp312)
+        # wheel into a fresh venv and prove that (a) scipy-openblas32 is NOT
+        # pulled in, (b) the vendored BLAS resolves, and (c) the full test
+        # suite passes against the installed stripped wheel.
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet twine
+          python -m twine check wheelhouse/*.whl
+          for whl in wheelhouse/*.whl; do
+            if python -c "import zipfile,sys; m=[n for n in zipfile.ZipFile(sys.argv[1]).namelist() if n.endswith('METADATA')][0]; sys.exit(any('scipy-openblas32' in l.lower() and l.lower().startswith('requires-dist') for l in zipfile.ZipFile(sys.argv[1]).read(m).decode().splitlines()))" "$whl"; then
+              echo "OK: $whl has no scipy-openblas32 Requires-Dist"
+            else
+              echo "FAIL: $whl still requires scipy-openblas32"; exit 1
+            fi
+          done
+          python -m venv /tmp/wheel-check
+          /tmp/wheel-check/bin/pip install --quiet wheelhouse/picobo-*cp312*.whl
+          /tmp/wheel-check/bin/pip install --quiet pytest scipy scikit-learn
+          if /tmp/wheel-check/bin/pip show scipy-openblas32 > /dev/null 2>&1; then
+            echo "FAIL: scipy-openblas32 was installed from the wheel"; exit 1
+          fi
+          /tmp/wheel-check/bin/python -c "import picobo; picobo.verify_numerics(); print('numerics OK, BLAS resolved from vendored lib')"
+          /tmp/wheel-check/bin/python -m pytest tests/ -q
+          /tmp/wheel-check/bin/python tests/test_validate_sklearn.py
+
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.os }}
           path: ./wheelhouse/*.whl
@@ -46,10 +105,10 @@ jobs:
     name: sdist
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build sdist
         run: pipx run build --sdist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sdist
           path: dist/*.tar.gz
@@ -67,7 +126,7 @@ jobs:
     permissions:
       id-token: write            # OIDC token for Trusted Publishing
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true   # collect wheels + sdist into dist/
@@ -89,7 +148,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

@@ -121,6 +121,33 @@ def _as_bounds(lb, ub, n_dim):
     return lb, ub
 
 
+def _as_finite_scalar(x, name):
+    """Validate a scalar that flows into C as a double: finite float."""
+    x = float(x)
+    if not np.isfinite(x):
+        raise ValueError(f"{name} must be finite, got {x}")
+    return x
+
+
+def _as_variance(x, name, strict=False):
+    """Validate a variance/scale scalar: finite and >= 0 (> 0 if strict)."""
+    x = _as_finite_scalar(x, name)
+    if x < 0.0 or (strict and x == 0.0):
+        raise ValueError(
+            f"{name} must be {'> 0' if strict else '>= 0'}, got {x}")
+    return x
+
+
+def _as_count(x, name, minimum):
+    """Validate an integer count that flows into C loop/allocation sizes."""
+    n = int(x)
+    if n != x:
+        raise ValueError(f"{name} must be an integer, got {x!r}")
+    if n < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {n}")
+    return n
+
+
 def seed_rng(seed):
     """Seed picoBO's library-global RNG (hyperopt restart draws).
 
@@ -135,6 +162,8 @@ def seed_rng(seed):
     """
     import ctypes as _ct
     _c.gp_seed_rng(_ct.c_uint(int(seed) & 0xFFFFFFFF))
+
+
 
 
 class GP:
@@ -194,12 +223,16 @@ class GP:
             raise ValueError(
                 f"ard_mode must be one of {sorted(ARD_MODES)}, "
                 f"got {ard_mode!r}")
+        noise = _as_variance(noise, "noise")
         kernel_id = KERNELS[kernel]
         self._ptr = _c.gp_create(c_int(n_dim), c_int(kernel_id))
         if not self._ptr:
             raise MemoryError("Failed to create GP model")
         self._n_dim = n_dim
         self._learn_noise = bool(learn_noise)
+        # Usability state: set True by a failed fit/update (Cholesky sentinel),
+        # which then makes predict/acquisition raise until a successful (re)fit.
+        self._fit_failed = False
         _c.gp_set_noise(self._ptr, c_double(noise))
         if ard_mode != "full":
             _c.gp_set_ard_mode(self._ptr, c_int(ARD_MODES[ard_mode]))
@@ -218,6 +251,7 @@ class GP:
         _c.gp_set_normalize(self._ptr, c_int(1 if normalize else 0))
 
     def set_noise(self, noise_var):
+        noise_var = _as_variance(noise_var, "noise_var")
         _c.gp_set_noise(self._ptr, c_double(noise_var))
 
     # ── Fixed per-point observation noise (opt-in) ────────────
@@ -328,6 +362,8 @@ class GP:
     def set_theta_bounds(self, lower, upper):
         lower = _as_theta_vector(lower, self.n_theta, "lower")
         upper = _as_theta_vector(upper, self.n_theta, "upper")
+        if np.any(upper < lower):
+            raise ValueError("each theta upper bound must be >= its lower bound")
         _c.gp_set_theta_bounds(self._ptr, _ptr(lower), _ptr(upper))
 
     # ── ARD Mode ──────────────────────────────────────────────
@@ -378,13 +414,67 @@ class GP:
         _c.gp_clear_prior(self._ptr)
 
     def set_dsp_prior(self, sigma=1.0):
+        sigma = _as_variance(sigma, "sigma", strict=True)
         _c.gp_set_dsp_prior(self._ptr, c_double(sigma))
 
     # ── Fitting ───────────────────────────────────────────────
 
-    # Sentinel returned by the C layer when the Cholesky decomposition fails
-    # (e.g. a non-positive-definite kernel matrix that jitter could not rescue).
+    # Sentinels returned by the C layer (GP_FIT_FAIL_* in picobo.h):
+    # -1e20 = numerical failure (a non-positive-definite kernel matrix that
+    # jitter could not rescue); -2e20 = allocation failure while growing the
+    # model, which leaves the previous fit UNCHANGED and therefore raises
+    # MemoryError instead of poisoning the model.
     _FIT_FAIL_SENTINEL = -1e20
+    _FIT_OOM_SENTINEL = -2e20
+
+    def _record_fit_result(self, lml, where):
+        """Track usability from a fit/update return value and warn on failure.
+
+        A finite log-marginal-likelihood above the C failure sentinels means
+        the factorization succeeded. The OOM sentinel (allocation failure;
+        the C layer leaves the previous fit unchanged) raises ``MemoryError``
+        without touching the usability flag. Any other sentinel or non-finite
+        value means the Cholesky failed (a singular kernel matrix that jitter
+        could not rescue): the model is marked not-usable and any later
+        predict/acquisition call raises (see :meth:`_raise_if_fit_failed`)
+        until a successful (re)fit. Returns ``lml`` unchanged so callers keep
+        their existing return contract.
+        """
+        if np.isfinite(lml) and lml <= self._FIT_OOM_SENTINEL:
+            raise MemoryError(
+                f"picobo.GP.{where}: could not allocate memory to grow the "
+                "model. The previous fit (if any) is unchanged and remains "
+                "usable."
+            )
+        if not np.isfinite(lml) or lml <= self._FIT_FAIL_SENTINEL:
+            self._fit_failed = True
+            warnings.warn(
+                f"picobo.GP.{where}: Cholesky decomposition failed; the model "
+                "is not usable and predict/acquisition calls will raise until a "
+                "successful (re)fit. This usually means a numerically singular "
+                "kernel matrix -- try a larger `noise`, fewer near-duplicate "
+                "points, or input normalization.",
+                RuntimeWarning, stacklevel=3,
+            )
+        else:
+            self._fit_failed = False
+        return lml
+
+    def _raise_if_fit_failed(self):
+        """Guard predict/acquisition: refuse to run on a numerically-failed model.
+
+        Only a fit/update that hit the Cholesky sentinel sets this state; a
+        never-fitted model is left alone (its behavior is unchanged), so this
+        turns the review's "silently unusable model returns garbage" case into a
+        clear error without affecting valid flows.
+        """
+        if self._fit_failed:
+            raise RuntimeError(
+                "picobo.GP: the last fit/update failed numerically (singular "
+                "kernel matrix), so this model cannot produce valid "
+                "predictions. Re-fit with a larger `noise`, fewer near-duplicate "
+                "points, or input normalization before predicting."
+            )
 
     def fit(self, X, y, n_restarts=3, noise_var=None):
         """Fit the GP: optimize hyperparameters and factorize the kernel.
@@ -409,6 +499,7 @@ class GP:
         float
             The log marginal likelihood at the fitted hyperparameters.
         """
+        n_restarts = _as_count(n_restarts, "n_restarts", 0)
         X, y, N = _validate_fit_xy(X, y, self._n_dim)
         D = self._n_dim
         if noise_var is not None:
@@ -416,16 +507,7 @@ class GP:
         apply_for_n(N)
         lml = _c.gp_fit(self._ptr, _ptr(X), c_int(N), c_int(D),
                         _ptr(y), c_int(n_restarts))
-        if lml <= self._FIT_FAIL_SENTINEL:
-            import warnings
-            warnings.warn(
-                "picobo.GP.fit: Cholesky decomposition failed; the model is "
-                "not usable and predictions will be invalid. This usually "
-                "means a numerically singular kernel matrix -- try a larger "
-                "`noise`, fewer near-duplicate points, or input normalization.",
-                RuntimeWarning, stacklevel=2,
-            )
-        return lml
+        return self._record_fit_result(lml, "fit")
 
     def fit_adaptive(self, X, y, n_restarts=3):
         """Fit with adaptive restart count: fewer restarts at large N.
@@ -435,6 +517,7 @@ class GP:
         Quality is preserved because with enough data the likelihood
         landscape has fewer local optima.
         """
+        n_restarts = _as_count(n_restarts, "n_restarts", 0)
         X, y, N = _validate_fit_xy(X, y, self._n_dim)
         D = self._n_dim
 
@@ -448,8 +531,9 @@ class GP:
             nr = 0  # single start — at large N the landscape is well-behaved
 
         apply_for_n(N)
-        return _c.gp_fit(self._ptr, _ptr(X), c_int(N), c_int(D),
-                         _ptr(y), c_int(nr))
+        lml = _c.gp_fit(self._ptr, _ptr(X), c_int(N), c_int(D),
+                        _ptr(y), c_int(nr))
+        return self._record_fit_result(lml, "fit_adaptive")
 
     def fit_warm(self, X, y, n_restarts=1, noise_var=None):
         """Refit hyperparameters warm-started from the current solution.
@@ -462,16 +546,19 @@ class GP:
         ``noise_var`` (length N) sets fixed per-point noise as in
         :meth:`fit`. Returns the log marginal likelihood.
         """
+        n_restarts = _as_count(n_restarts, "n_restarts", 0)
         X, y, N = _validate_fit_xy(X, y, self._n_dim)
         D = self._n_dim
         if noise_var is not None:
             self.set_noise_vector(self._noise_vector_arg(noise_var, N))
         apply_for_n(N)
         if n_restarts <= 1:
-            return _c.gp_fit_warm(self._ptr, _ptr(X), c_int(N), c_int(D),
-                                  _ptr(y))
-        return _c.gp_fit_warm_restarts(self._ptr, _ptr(X), c_int(N),
-                                       c_int(D), _ptr(y), c_int(n_restarts))
+            lml = _c.gp_fit_warm(self._ptr, _ptr(X), c_int(N), c_int(D),
+                                 _ptr(y))
+        else:
+            lml = _c.gp_fit_warm_restarts(self._ptr, _ptr(X), c_int(N),
+                                          c_int(D), _ptr(y), c_int(n_restarts))
+        return self._record_fit_result(lml, "fit_warm")
 
     def update(self, x_new, y_new, noise_var=0.0):
         """Add one observation via a rank-1 Cholesky update (O(N^2)).
@@ -492,9 +579,11 @@ class GP:
             if not np.isfinite(nv) or nv < 0.0:
                 raise ValueError("noise_var must be finite and >= 0")
             self._require_noise_vector_support()
-            return _c.gp_update_noisy(self._ptr, _ptr(x_new),
-                                      c_double(float(y_new)), c_double(nv))
-        return _c.gp_update(self._ptr, _ptr(x_new), c_double(float(y_new)))
+            lml = _c.gp_update_noisy(self._ptr, _ptr(x_new),
+                                     c_double(float(y_new)), c_double(nv))
+        else:
+            lml = _c.gp_update(self._ptr, _ptr(x_new), c_double(float(y_new)))
+        return self._record_fit_result(lml, "update")
 
     def update_batch(self, X_new, y_new, noise_var=None):
         """Add several observations via successive rank-1 updates.
@@ -505,10 +594,12 @@ class GP:
         X_new, y_new, B = _validate_fit_xy(X_new, y_new, self._n_dim)
         if noise_var is not None:
             nv = self._noise_vector_arg(noise_var, B)
-            return _c.gp_update_batch_noisy(self._ptr, _ptr(X_new),
-                                            _ptr(y_new), _ptr(nv), c_int(B))
-        return _c.gp_update_batch(self._ptr, _ptr(X_new), _ptr(y_new),
-                                  c_int(B))
+            lml = _c.gp_update_batch_noisy(self._ptr, _ptr(X_new),
+                                           _ptr(y_new), _ptr(nv), c_int(B))
+        else:
+            lml = _c.gp_update_batch(self._ptr, _ptr(X_new), _ptr(y_new),
+                                     c_int(B))
+        return self._record_fit_result(lml, "update_batch")
 
     def recompute(self):
         _c.gp_recompute(self._ptr)
@@ -529,6 +620,7 @@ class GP:
             raise ValueError(
                 f"strategy must be one of {sorted(strategies)}, "
                 f"got {strategy!r}")
+        interval = _as_count(interval, "interval", 1)
         _c.gp_set_refit_strategy(self._ptr,
                                  c_int(strategies[strategy]),
                                  c_int(interval))
@@ -557,7 +649,8 @@ class GP:
         stay trapped in a stale local optimum. The Python-side counterpart
         for explicit refits is ``fit_warm(..., n_restarts=...)``.
         """
-        _c.gp_set_warm_restarts(self._ptr, c_int(int(n_restarts)))
+        _c.gp_set_warm_restarts(self._ptr,
+                                c_int(_as_count(n_restarts, "n_restarts", 0)))
 
     def set_fit_objective(self, objective):
         """Choose the hyperparameter fitting objective.
@@ -606,6 +699,7 @@ class GP:
         -------
         (mean, std) : tuple of arrays, each shape (M,)
         """
+        self._raise_if_fit_failed()
         X_test = _as_test_matrix(X_test, self._n_dim)
         M = X_test.shape[0]
         mean = np.empty(M, dtype=np.float64)
@@ -616,6 +710,7 @@ class GP:
 
     def predict_mean(self, X_test):
         """Posterior mean only (faster than :meth:`predict` when std is unused)."""
+        self._raise_if_fit_failed()
         X_test = _as_test_matrix(X_test, self._n_dim)
         M = X_test.shape[0]
         mean = np.empty(M, dtype=np.float64)
@@ -630,6 +725,7 @@ class GP:
         with :meth:`predict`'s std. Intended for modest M (batch sizes /
         candidate sets) — cost is O(N^2 M + N M^2).
         """
+        self._raise_if_fit_failed()
         X_test = _as_test_matrix(X_test, self._n_dim)
         M = X_test.shape[0]
         mean = np.empty(M, dtype=np.float64)
@@ -652,7 +748,9 @@ class GP:
     # ── Acquisition ───────────────────────────────────────────
 
     def acquisition_ei(self, X_cand, f_best):
+        self._raise_if_fit_failed()
         X_cand = _as_test_matrix(X_cand, self._n_dim, name="X_cand")
+        f_best = _as_finite_scalar(f_best, "f_best")
         M = X_cand.shape[0]
         ei = np.empty(M, dtype=np.float64)
         _c.gp_acquisition_ei(self._ptr, _ptr(X_cand), c_int(M),
@@ -665,14 +763,16 @@ class GP:
         Returns ``(ei, grad)`` where ``grad`` is ``d(EI)/dx`` (shape ``(n_dim,)``)
         in the original input space.
         """
+        self._raise_if_fit_failed()
         x = np.ascontiguousarray(x, dtype=np.float64).ravel()
         if x.size != self._n_dim:
             raise ValueError(
                 f"x has {x.size} entries, expected n_dim={self._n_dim}")
         if not np.all(np.isfinite(x)):
             raise ValueError("x contains non-finite values (NaN or Inf)")
+        f_best = _as_finite_scalar(f_best, "f_best")
         grad = np.empty(x.size, dtype=np.float64)
-        ei = _c.gp_ei_value_grad(self._ptr, _ptr(x), c_double(float(f_best)),
+        ei = _c.gp_ei_value_grad(self._ptr, _ptr(x), c_double(f_best),
                                  _ptr(grad))
         return ei, grad
 
@@ -688,7 +788,12 @@ class GP:
         same on every call. ``n_local_starts=0`` returns the screening
         argmin (no refinement). Returns ``(x_best, ei_best)``.
         """
+        self._raise_if_fit_failed()
         lb, ub = _as_bounds(lb, ub, self._n_dim)
+        f_best = _as_finite_scalar(f_best, "f_best")
+        n_candidates = _as_count(n_candidates, "n_candidates", 1)
+        n_local_starts = _as_count(n_local_starts, "n_local_starts", 0)
+        max_lbfgs_iter = _as_count(max_lbfgs_iter, "max_lbfgs_iter", 0)
         x_best = np.empty(self._n_dim, dtype=np.float64)
         try:
             samp = self.ACQ_SAMPLERS[sampler]
@@ -697,26 +802,39 @@ class GP:
                 f"sampler must be one of {sorted(self.ACQ_SAMPLERS)}, "
                 f"got {sampler!r}") from None
         val = _c.gp_optimize_ei_sampler(self._ptr, _ptr(lb), _ptr(ub),
-                                        c_double(float(f_best)),
+                                        c_double(f_best),
                                         c_int(n_candidates),
                                         c_int(n_local_starts),
                                         c_int(max_lbfgs_iter), c_int(samp),
                                         _ptr(x_best))
+        if np.isnan(val):
+            # Arguments were validated above, so NAN means the C optimizer
+            # could not allocate its candidate buffers.
+            raise MemoryError("gp_optimize_ei: candidate allocation failed")
         return x_best, val
 
     def optimize_lcb(self, lb, ub, kappa=2.0, n_candidates=2048,
                      n_local_starts=5, max_lbfgs_iter=20):
         """Minimize LCB(x) = mu - kappa*sigma in C. Returns ``(x_best, lcb_best)``."""
+        self._raise_if_fit_failed()
         lb, ub = _as_bounds(lb, ub, self._n_dim)
+        kappa = _as_finite_scalar(kappa, "kappa")
+        n_candidates = _as_count(n_candidates, "n_candidates", 1)
+        n_local_starts = _as_count(n_local_starts, "n_local_starts", 0)
+        max_lbfgs_iter = _as_count(max_lbfgs_iter, "max_lbfgs_iter", 0)
         x_best = np.empty(self._n_dim, dtype=np.float64)
         val = _c.gp_optimize_lcb(self._ptr, _ptr(lb), _ptr(ub),
-                                 c_double(float(kappa)),
+                                 c_double(kappa),
                                  c_int(n_candidates), c_int(n_local_starts),
                                  c_int(max_lbfgs_iter), _ptr(x_best))
+        if np.isnan(val):
+            raise MemoryError("gp_optimize_lcb: candidate allocation failed")
         return x_best, val
 
     def acquisition_lcb(self, X_cand, kappa=2.0):
+        self._raise_if_fit_failed()
         X_cand = _as_test_matrix(X_cand, self._n_dim, name="X_cand")
+        kappa = _as_finite_scalar(kappa, "kappa")
         M = X_cand.shape[0]
         lcb = np.empty(M, dtype=np.float64)
         _c.gp_acquisition_lcb(self._ptr, _ptr(X_cand), c_int(M),
@@ -724,7 +842,9 @@ class GP:
         return lcb
 
     def acquisition_pi(self, X_cand, f_best):
+        self._raise_if_fit_failed()
         X_cand = _as_test_matrix(X_cand, self._n_dim, name="X_cand")
+        f_best = _as_finite_scalar(f_best, "f_best")
         M = X_cand.shape[0]
         pi = np.empty(M, dtype=np.float64)
         _c.gp_acquisition_pi(self._ptr, _ptr(X_cand), c_int(M),
@@ -779,24 +899,24 @@ class GP:
         }
 
     def neg_lml(self, theta):
-        theta = np.ascontiguousarray(theta, dtype=np.float64)
+        theta = _as_theta_vector(theta, self.n_theta, "theta")
         return _c.gp_neg_lml(self._ptr, _ptr(theta))
 
     def neg_lml_grad(self, theta):
-        theta = np.ascontiguousarray(theta, dtype=np.float64)
-        grad = np.empty(len(theta), dtype=np.float64)
+        theta = _as_theta_vector(theta, self.n_theta, "theta")
+        grad = np.empty(self.n_theta, dtype=np.float64)
         val = _c.gp_neg_lml_grad(self._ptr, _ptr(theta), _ptr(grad))
         return val, grad
 
     def neg_lpl(self, theta):
         """Negative LOO pseudo-likelihood (with theta priors) at ``theta``."""
-        theta = np.ascontiguousarray(theta, dtype=np.float64)
+        theta = _as_theta_vector(theta, self.n_theta, "theta")
         return _c.gp_neg_lpl(self._ptr, _ptr(theta))
 
     def neg_lpl_grad(self, theta):
         """Value and analytic gradient (R&W eq. 5.13) of the negative LPL."""
-        theta = np.ascontiguousarray(theta, dtype=np.float64)
-        grad = np.empty(len(theta), dtype=np.float64)
+        theta = _as_theta_vector(theta, self.n_theta, "theta")
+        grad = np.empty(self.n_theta, dtype=np.float64)
         val = _c.gp_neg_lpl_grad(self._ptr, _ptr(theta), _ptr(grad))
         return val, grad
 

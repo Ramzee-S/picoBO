@@ -1,5 +1,10 @@
 /* picobo.h — Lightning-fast Gaussian Process for Bayesian Optimization
  *
+ * API STABILITY: this C interface is INTERNAL and carries no stability
+ * guarantee — it may change between any two releases without notice or a
+ * deprecation cycle (see API_STABILITY.md). The supported public API is
+ * the Python package (`picobo.minimize`, `picobo.Optimizer`, `picobo.GP`).
+ *
  * Design principles:
  *   1. Single header, single shared library
  *   2. All matrices are double*, column-major (LAPACK-compatible)
@@ -32,6 +37,16 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Failure sentinels returned by the double-returning fit/update entry
+ * points (gp_fit, gp_fit_warm*, gp_update*). Any return <= GP_FIT_FAIL_NUMERIC
+ * is a failure, not a log-marginal-likelihood:
+ *   GP_FIT_FAIL_NUMERIC — numerical failure (Cholesky/decomposition) or
+ *                         invalid arguments; the model may be unusable.
+ *   GP_FIT_FAIL_NOMEM   — allocation failure while growing capacity; the
+ *                         model is left UNCHANGED (previous fit stays valid). */
+#define GP_FIT_FAIL_NUMERIC (-1e20)
+#define GP_FIT_FAIL_NOMEM   (-2e20)
 
 /* ── Kernel types ─────────────────────────────────────────────── */
 typedef enum {
@@ -309,7 +324,10 @@ void gp_acquisition_pi(const gp_model_t* model,
 #define GP_ACQ_SAMPLER_LHS     3
 
 /* max_lbfgs_iter > 0: use L-BFGS-B refinement; == 0: coordinate perturbation.
- * n_local_starts == 0: screen-only (returns the screening argmin). */
+ * n_local_starts == 0: screen-only (returns the screening argmin).
+ * All gp_optimize_* variants return NAN (x_best_out untouched) on invalid
+ * arguments (n_candidates <= 0, D <= 0, candidate-buffer size overflow) or
+ * candidate-buffer allocation failure; no finite acquisition value is NAN. */
 double gp_optimize_ei(gp_model_t* model,
                       const double* lb, const double* ub,
                       double f_best,
@@ -381,6 +399,7 @@ double gp_neg_lpl_grad(gp_model_t* model,
 int         gp_get_n_train(const gp_model_t* model);
 int         gp_get_n_dim(const gp_model_t* model);
 const char* gp_version(void);
+
 
 #ifdef __cplusplus
 }

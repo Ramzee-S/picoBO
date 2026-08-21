@@ -13,7 +13,7 @@
 #define PICOBO_MAX_GROUPS   64
 /* Keep in sync with python/picobo/__init__.py (checked by tests/test_build.py
  * via gp_version()). */
-#define PICOBO_VERSION     "0.4.0.11"
+#define PICOBO_VERSION     "0.4.0.12"
 
 /* Fixed-size stack buffers throughout the C core are sized by PICOBO_MAX_DIM,
  * while gp_create() only admits n_dim <= GP_MAX_DIM. If a future edit raised

@@ -243,13 +243,14 @@ else()
     install(FILES include/picobo.h DESTINATION include)
 endif()
 
-# Native C tests (direct C-ABI, no Python). Built when the sources are present;
-# registered with CTest so `ctest` runs them and the ASan/UBSan CI job can
-# execute them under the sanitizers. They link the SHARED picobo target (not
+# Native C tests (direct C-ABI, no Python). Built for dev/CI only (skipped in
+# wheel builds — scikit-build-core defines SKBUILD — since a wheel ships no test
+# binaries). Registered with CTest so `ctest` runs them and the ASan/UBSan CI job
+# can execute them under the sanitizers. They link the SHARED picobo target (not
 # picobo_static): the shared library resolves BLAS internally and exports the
 # internal kernel symbols that test_kernel exercises, avoiding a static
 # link-order problem between the bundled L-BFGS-B and a symbol-prefixed BLAS.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gp.c")
+if(NOT DEFINED SKBUILD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gp.c")
     enable_testing()
 
     add_executable(test_gp tests/test_gp.c)
@@ -264,15 +265,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gp.c")
     add_test(NAME test_kernel COMMAND test_kernel)
 endif()
 
-# Benchmarks
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/bench_gp.c")
-    add_executable(bench_gp bench/bench_gp.c)
-    target_link_libraries(bench_gp picobo_static)
-endif()
-
-# Copy shared lib into the source package dir for editable/dev use only.
-# Skipped for wheel builds (scikit-build-core), where the install() rule above
-# places the library into the wheel instead.
+# Copy the freshly built shared lib into the source package dir so an in-tree
+# `PYTHONPATH=python` dev checkout picks it up. Skipped for wheel builds
+# (scikit-build-core defines SKBUILD), where the install() rule above places the
+# library into the wheel instead.
+# NOTE: this runs for ANY build config, so building picobo from a separate build
+# tree (e.g. a Debug/sanitizer build) OVERWRITES the release .so here. After such
+# a build, relink release:  cmake --build build --target picobo --clean-first
 if(NOT DEFINED SKBUILD)
     add_custom_command(TARGET picobo POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy

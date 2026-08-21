@@ -17,10 +17,9 @@ since transforms are O(N) and the GP engine + acquisition remain in C.
 """
 import numpy as np
 from .engine import GP
-from . import _lib as _picobo_lib
 
 try:
-    from . import _lib as _lib2
+    from . import _lib  # noqa: F401 -- availability probe for the C fast path
     _HAS_C_EXT = True
 except (ImportError, OSError):
     _HAS_C_EXT = False
@@ -692,6 +691,12 @@ class Optimizer:
             _, grad_p = self._gp.neg_lml_grad(theta_p)
             H[i, :] = (grad_p - grad0) / eps
 
+        # neg_lml_grad evaluates by writing theta into the model, so after
+        # the probe loop the GP sits at the last perturbed theta; restore
+        # the MLE state before anything predicts from this model.
+        self._gp.set_theta(theta_mle)
+        self._gp.recompute()
+
         # Symmetrize
         H = 0.5 * (H + H.T)
 
@@ -1154,22 +1159,19 @@ class Optimizer:
         acq = self._current_acq()
         self._acq_step += 1
 
-        # For EI without ensemble/warping/penalization, use C-level optimizer
+        # For EI without ensemble/warping/penalization, use C-level optimizer.
+        # Route through GP.optimize_ei (not the raw ctypes symbol) so the
+        # fit-failed guard, bounds/scalar validation, and the C NAN sentinel
+        # translation all apply here too; the checks are O(D) per call.
         if (acq == "ei" and _HAS_C_EXT
                 and not self._theta_ensemble and not self._input_warping
                 and not self._local_penalization):
-            x_best = np.empty(d, dtype=np.float64)
-            _lib2._lib2.gp_optimize_ei_sampler(
-                self._gp._ptr,
-                lb.ctypes.data_as(_lib2.c_double_p),
-                ub.ctypes.data_as(_lib2.c_double_p),
-                _lib2.c_double(f_best_t),
-                _lib2.c_int(self._n_sobol_candidates),
-                _lib2.c_int(self._n_local_starts),
-                _lib2.c_int(self._max_local_iters),
-                _lib2.c_int(GP.ACQ_SAMPLERS[self._candidate_sampler]),
-                x_best.ctypes.data_as(_lib2.c_double_p),
-            )
+            x_best, _ = self._gp.optimize_ei(
+                lb, ub, f_best_t,
+                n_candidates=self._n_sobol_candidates,
+                n_local_starts=self._n_local_starts,
+                max_lbfgs_iter=self._max_local_iters,
+                sampler=self._candidate_sampler)
             return x_best
 
         # Python-level candidate generation (sampler-aware; scipy path

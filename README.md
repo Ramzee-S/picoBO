@@ -9,7 +9,7 @@
 
 picoBO aims to enable high-performing, *fast* Bayesian Optimization (BO) for
 optimization problems with **small evaluation budgets** (roughly **N < 500**)
-and **low-medium input dimensions**: the reccomended range is **D ≤ 25**. 
+and **low-medium input dimensions**: the recommended range is **D ≤ 25**. 
 At higher dimensions, GP surrogate quality at small budgets starts to degrade 
 (consider `ard_mode="isotropic"` or `"grouped"` there).
 
@@ -296,6 +296,10 @@ unconstrained use.
 | `picobo.GP` | Raw GP | Custom pipelines, fitting/prediction only |
 | `picobo.fit_auto()` | Cross-model selection | Fit kernel/ARD candidates, keep the best by LOO/k-fold NLPD |
 | `picobo.PathwiseSampler` | Posterior sample paths | Pathwise (RFF) Thompson sampling, custom batch/async schemes |
+
+Stability tiers (supported / experimental / internal) are defined in
+[`API_STABILITY.md`](API_STABILITY.md). Note the C library and its header
+(`picobo.h`) are **internal** — only the Python API above is supported.
 
 ## Configuration reference
 

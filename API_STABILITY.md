@@ -57,6 +57,30 @@ Anything not listed above — modules and names prefixed with `_`
 `libpicobo`/`picobo.h`, and undocumented keyword arguments — is internal and may
 change or disappear at any time. Do not rely on it.
 
+## Error handling
+
+picoBO uses one consistent policy for reporting failures:
+
+- **Malformed input raises immediately.** Wrong array rank/shape, a wrong column
+  count, a wrong `theta`/`prior`/`bounds` length, non-finite entries, an unknown
+  `kernel`/`ard_mode`/strategy name, or invalid bounds raise `ValueError` at the
+  Python boundary before any pointer crosses into C. There are no silent
+  fallbacks (an unknown kernel is an error, not a coerced RBF).
+- **Resource failure raises.** If the native model cannot be allocated,
+  construction raises `MemoryError`. If a `fit`/`update` cannot allocate
+  memory to *grow* an existing model, it raises `MemoryError` and the
+  previous fit is left unchanged (the model stays usable). If the C
+  acquisition optimizer cannot allocate its candidate buffers,
+  `optimize_ei`/`optimize_lcb` raise `MemoryError`.
+- **Numerical fit failure is loud and sticky.** If a `fit`/`fit_warm`/
+  `fit_adaptive`/`update`/`update_batch` cannot factorize the kernel (a singular
+  matrix that jitter cannot rescue), it emits a `RuntimeWarning` and marks the
+  model unusable. Any subsequent `predict`/`predict_mean`/`predict_full_cov`,
+  `acquisition_*`, `ei_value_grad`, or `optimize_ei`/`optimize_lcb` call then
+  raises `RuntimeError` — rather than returning plausible-looking garbage — until
+  a successful re-fit clears the state. Re-fit with a larger `noise`, fewer
+  near-duplicate points, or input normalization.
+
 ## Deprecation approach
 
 While pre-1.0, we aim to:

@@ -1,0 +1,459 @@
+"""Behavioral tests for the v3 ``Optimizer`` (the supported ask/tell engine).
+
+optimizer.py was the least-covered supported module (~59%): the refit
+strategies, the acquisition-strategy menu, the target/input transforms, the
+experimental flags, and the failure-recovery paths had no direct tests. These
+tests exercise each documented configuration on tiny problems (D=2-3, N<=20,
+n_restarts=1) so the whole file runs in seconds.
+
+Run with: pytest tests/test_optimizer_v3.py -v
+"""
+import numpy as np
+import pytest
+
+from picobo import Optimizer, seed_rng
+
+
+def _quad(X):
+    return np.sum((np.atleast_2d(X) - 0.4) ** 2, axis=1)
+
+
+def _make_data(d=2, n=12, rng_seed=0):
+    rng = np.random.default_rng(rng_seed)
+    X = rng.random((n, d))
+    return X, _quad(X)
+
+
+def _fast_opt(**kw):
+    """Optimizer with cheap settings; kw overrides."""
+    kw.setdefault("n_dim", 2)
+    kw.setdefault("n_restarts", 1)
+    kw.setdefault("n_sobol_candidates", 64)
+    kw.setdefault("n_local_starts", 2)
+    kw.setdefault("max_local_iters", 5)
+    return Optimizer(**kw)
+
+
+def _told(**kw):
+    opt = _fast_opt(**kw)
+    X, y = _make_data(d=kw.get("n_dim", 2))
+    opt.tell(X, y)
+    return opt
+
+
+def _assert_in_unit_box(x, d=2):
+    x = np.asarray(x)
+    assert x.shape == (d,)
+    assert np.all(x >= 0.0) and np.all(x <= 1.0)
+    assert np.all(np.isfinite(x))
+
+
+# ── Constructor validation ───────────────────────────────────────────────
+
+def test_bad_preset_raises():
+    with pytest.raises(ValueError, match="preset"):
+        Optimizer(2, preset="turbo")
+
+
+def test_bad_refit_interval_raises():
+    for bad in (0, -1, 1.5, "always"):
+        with pytest.raises(ValueError, match="refit_interval"):
+            Optimizer(2, refit_interval=bad)
+
+
+def test_bad_n_sobol_candidates_raises():
+    for bad in (0, -8, "many"):
+        with pytest.raises(ValueError, match="n_sobol_candidates"):
+            Optimizer(2, n_sobol_candidates=bad)
+
+
+def test_bad_candidate_sampler_raises():
+    with pytest.raises(ValueError, match="candidate_sampler"):
+        Optimizer(2, candidate_sampler="random")
+
+
+def test_bad_theta_prior_raises():
+    with pytest.raises(ValueError, match="theta_prior"):
+        Optimizer(2, theta_prior="cauchy")
+
+
+def test_fast_preset_sets_auto_schedules():
+    opt = Optimizer(3, preset="fast")
+    assert opt._refit_interval == "auto"
+    assert opt._n_sobol_candidates_base == "auto"
+    # Explicit non-default values win over the preset.
+    opt2 = Optimizer(3, preset="fast", refit_interval=7,
+                     n_sobol_candidates=128)
+    assert opt2._refit_interval == 7
+    assert opt2._n_sobol_candidates_base == 128
+
+
+# ── Candidate-count and refit-interval schedules ─────────────────────────
+
+def test_auto_candidates_scale_with_d():
+    assert Optimizer(2, n_sobol_candidates="auto")._n_sobol_candidates == 256
+    assert Optimizer(8, n_sobol_candidates="auto")._n_sobol_candidates == 512
+    assert Optimizer(40, ard_mode="isotropic",
+                     n_sobol_candidates="auto")._n_sobol_candidates == 2048
+
+
+def test_adaptive_candidates_multiplier():
+    opt = Optimizer(12, n_sobol_candidates=100, adaptive_candidates=True)
+    assert opt._n_sobol_candidates == 200  # 100 * (12 // 5)
+
+
+def test_auto_periodic_interval_grows_with_n():
+    opt = _fast_opt(refit_interval="auto")
+    assert opt._periodic_interval() == 5  # no data yet -> floor
+    opt._y = np.zeros(100)
+    assert opt._periodic_interval() == 12  # 100 // 8
+    opt._y = np.zeros(1000)
+    assert opt._periodic_interval() == 50  # clamped
+
+
+# ── Refit strategies keep the model usable ───────────────────────────────
+
+@pytest.mark.parametrize("strategy",
+                         ["full", "warm", "periodic", "adaptive", "none"])
+def test_tell_one_under_each_refit_strategy(strategy):
+    seed_rng(0)
+    opt = _told(refit_strategy=strategy)
+    rng = np.random.default_rng(1)
+    for _ in range(7):  # crosses the periodic default interval of 5
+        x = rng.random(2)
+        opt.tell_one(x, float(_quad(x)[0]))
+    assert opt.n_train == 19
+    mu, std = opt.predict(np.array([[0.4, 0.4]]))
+    assert np.isfinite(mu[0]) and np.isfinite(std[0]) and std[0] >= 0
+    _assert_in_unit_box(opt.suggest())
+
+
+def test_tell_one_from_empty_bootstraps():
+    opt = _fast_opt(power_transform=False)
+    opt.tell_one([0.2, 0.8], 0.5)
+    assert opt.n_train == 1
+    opt.tell_one([0.6, 0.1], 0.3)
+    assert opt.n_train == 2
+
+
+@pytest.mark.parametrize("strategy",
+                         ["full", "warm", "periodic", "adaptive", "none"])
+def test_tell_batch_under_each_refit_strategy(strategy):
+    seed_rng(0)
+    opt = _told(refit_strategy=strategy)
+    Xb, yb = _make_data(n=6, rng_seed=2)
+    opt.tell_batch(Xb, yb)
+    assert opt.n_train == 18
+    assert np.isfinite(opt.predict_mean(np.array([[0.4, 0.4]]))[0])
+
+
+def test_tell_batch_empty_is_noop():
+    opt = _told()
+    n = opt.n_train
+    opt.tell_batch(np.empty((0, 2)), np.empty(0))
+    assert opt.n_train == n
+
+
+def test_tell_batch_on_fresh_optimizer_delegates_to_tell():
+    opt = _fast_opt()
+    X, y = _make_data()
+    opt.tell_batch(X, y)
+    assert opt.n_train == len(y)
+
+
+def test_periodic_refit_fires_at_interval():
+    seed_rng(0)
+    opt = _told(refit_strategy="periodic", refit_interval=3)
+    fits = []
+    orig = opt._gp.fit_warm
+    opt._gp.fit_warm = lambda *a, **k: (fits.append(1), orig(*a, **k))[1]
+    rng = np.random.default_rng(3)
+    for _ in range(6):
+        x = rng.random(2)
+        opt.tell_one(x, float(_quad(x)[0]))
+    assert len(fits) == 2  # at updates 3 and 6
+
+
+def test_refit_resets_counters():
+    seed_rng(0)
+    opt = _told(refit_strategy="periodic")
+    x = np.array([0.9, 0.9])
+    opt.tell_one(x, float(_quad(x)[0]))
+    assert opt._updates == 1
+    opt.refit(n_restarts=1)
+    assert opt._updates == 0 and opt._since_refit == 0
+
+
+# ── Acquisition strategies ───────────────────────────────────────────────
+
+@pytest.mark.parametrize("strategy", ["ei", "lcb", "ts", "ei_ts", "ei_lcb",
+                                      "ei_lcb_adaptive", "portfolio"])
+def test_suggest_under_each_acq_strategy(strategy):
+    seed_rng(0)
+    opt = _told(acq_strategy=strategy, seed=7)
+    for _ in range(3):  # cover the alternation cycle (acq_lcb_freq=3)
+        _assert_in_unit_box(opt.suggest())
+
+
+def test_current_acq_alternation_pattern():
+    opt = _fast_opt(acq_strategy="ei_lcb", acq_lcb_freq=3)
+    seq = []
+    for _ in range(6):
+        seq.append(opt._current_acq())
+        opt._acq_step += 1
+    assert seq == ["ei", "ei", "lcb", "ei", "ei", "lcb"]
+
+
+def test_adaptive_kappa_decays_and_stays_positive():
+    opt = _fast_opt(acq_strategy="ei_lcb_adaptive", acq_lcb_kappa=2.0)
+    opt._y = np.zeros(10)
+    opt._acq_step = 1
+    k_early = opt._adaptive_kappa()
+    opt._y = np.zeros(90)
+    opt._acq_step = 90
+    k_late = opt._adaptive_kappa()
+    assert k_early > 0 and k_late > 0
+    assert k_late < k_early * 2.5  # decays or at least stays bounded
+
+
+def test_suggest_respects_custom_bounds():
+    seed_rng(0)
+    opt = _told()
+    bounds = np.array([[-2.0, -1.0], [3.0, 4.0]])
+    for strategy_x in range(3):
+        x = opt.suggest(bounds=bounds)
+        assert -2.0 <= x[0] <= -1.0
+        assert 3.0 <= x[1] <= 4.0
+
+
+def test_suggest_with_degenerate_bound_dimension():
+    """A zero-width dimension must not crash and must pin that coordinate."""
+    seed_rng(0)
+    opt = _told()
+    bounds = np.array([[0.0, 1.0], [0.5, 0.5]])
+    x = opt.suggest(bounds=bounds)
+    assert x[1] == pytest.approx(0.5)
+
+
+def test_ts_suggest_is_seed_deterministic():
+    seed_rng(0)
+    a = _told(acq_strategy="ts", seed=11)
+    seed_rng(0)
+    b = _told(acq_strategy="ts", seed=11)
+    np.testing.assert_array_equal(a.suggest(), b.suggest())
+
+
+def test_suggest_with_pending_rolls_back(recwarn):
+    seed_rng(0)
+    opt = _told()
+    n_before = opt._gp.n_train
+    pending = np.array([[0.3, 0.3], [0.7, 0.7]])
+    x = opt.suggest(pending=pending)
+    _assert_in_unit_box(x)
+    assert opt._gp.n_train == n_before  # fantasies rolled back
+    # And a suggestion is still possible afterwards.
+    _assert_in_unit_box(opt.suggest())
+
+
+def test_ask_helpers_return_per_candidate_scores():
+    seed_rng(0)
+    opt = _told()
+    Xc = np.random.default_rng(5).random((8, 2))
+    for scores in (opt.ask_ei(Xc), opt.ask_lcb(Xc), opt.ask_pi(Xc)):
+        assert scores.shape == (8,)
+        assert np.all(np.isfinite(scores))
+
+
+# ── Batch suggestions ────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("liar", ["kb", "cl", "pessimistic"])
+def test_suggest_batch_kb_liars(liar):
+    seed_rng(0)
+    opt = _told()
+    n_before = opt._gp.n_train
+    batch = opt.suggest_batch(3, liar=liar)
+    assert len(batch) == 3
+    for x in batch:
+        _assert_in_unit_box(x)
+    assert opt._gp.n_train == n_before  # fantasy updates rolled back
+    # Batch points are mutually distinct.
+    for i in range(3):
+        for j in range(i + 1, 3):
+            assert np.linalg.norm(batch[i] - batch[j]) > 1e-6
+
+
+def test_suggest_batch_ts_rff():
+    seed_rng(0)
+    opt = _told(seed=13)
+    batch = opt.suggest_batch(3, strategy="ts_rff")
+    assert len(batch) == 3
+    for x in batch:
+        _assert_in_unit_box(x)
+
+
+def test_suggest_batch_unknown_strategy_raises():
+    opt = _told()
+    with pytest.raises(ValueError, match="batch strategy"):
+        opt.suggest_batch(2, strategy="qei")
+
+
+# ── Target transforms ────────────────────────────────────────────────────
+
+def test_predict_inverts_transforms_back_to_original_scale():
+    """With standardize+power on, predictions live on the original y scale."""
+    seed_rng(0)
+    X, y = _make_data(n=20)
+    opt = _fast_opt()
+    opt.tell(X, y)
+    mu, _ = opt.predict(X)
+    # In-sample means should approximate the (original-scale) targets.
+    assert np.corrcoef(mu, y)[0, 1] > 0.9
+
+
+def test_transform_round_trip_standardize_power():
+    opt = _fast_opt()
+    y = np.abs(np.random.default_rng(0).normal(size=30)) ** 3  # skewed
+    y_t = opt._transform_y(y)
+    y_back = opt._inverse_transform_y(y_t)
+    np.testing.assert_allclose(y_back, y, rtol=1e-6, atol=1e-8)
+    # Single-value path matches the array path.
+    one = opt._transform_y_single(float(y[4]))
+    assert one == pytest.approx(y_t[4], rel=1e-6)
+
+
+def test_copula_transform_produces_gaussian_scores():
+    seed_rng(0)
+    opt = _fast_opt(copula_transform=True)
+    assert opt._power_transform is False and opt._y_standardize is False
+    y = np.exp(np.random.default_rng(0).normal(size=25))  # log-normal
+    y_t = opt._transform_y(y)
+    assert np.all(np.isfinite(y_t))
+    assert abs(float(np.mean(y_t))) < 0.5  # roughly centered normal scores
+    # Rank order is preserved.
+    np.testing.assert_array_equal(np.argsort(y_t), np.argsort(y))
+    # End to end: fit + suggest still work.
+    X, _ = _make_data(n=25)
+    opt.tell(X, y)
+    _assert_in_unit_box(opt.suggest())
+
+
+def test_copula_transform_small_n_falls_back_to_standardize():
+    opt = _fast_opt(copula_transform=True)
+    y_t = opt._transform_y(np.array([1.0, 2.0]))
+    assert y_t.shape == (2,)
+    assert np.all(np.isfinite(y_t))
+
+
+def test_adaptive_y_selects_a_mode_and_fits():
+    seed_rng(0)
+    opt = _fast_opt(adaptive_y=True)
+    X = np.random.default_rng(0).random((20, 2))
+    y = np.exp(5.0 * _quad(X))  # heavily skewed targets
+    opt.tell(X, y)
+    assert opt._adaptive_y_mode in ("standardize", "copula",
+                                    "power_standardize")
+    _assert_in_unit_box(opt.suggest())
+
+
+# ── Experimental flags (smoke: fit + suggest stay usable) ────────────────
+
+def test_theta_ensemble_suggest_and_restore():
+    seed_rng(0)
+    opt = _told(theta_ensemble=True, n_theta_samples=3)
+    assert opt._theta_samples is not None
+    assert opt._theta_samples.shape[0] == 3
+    theta_before = opt._gp.get_theta()
+    _assert_in_unit_box(opt.suggest())
+    # Ensemble acquisition must restore the MLE theta afterwards.
+    np.testing.assert_allclose(opt._gp.get_theta(), theta_before)
+
+
+def test_input_warping_suggest_in_original_space():
+    seed_rng(0)
+    opt = _told(input_warping=True)
+    assert opt._warp_params.shape == (2, 2)
+    _assert_in_unit_box(opt.suggest())
+    mu, _ = opt.predict(np.array([[0.4, 0.4]]))
+    assert np.isfinite(mu[0])
+
+
+def test_local_penalization_zeroes_scores_at_training_points():
+    seed_rng(0)
+    opt = _told(local_penalization=True, penalization_radius=0.05)
+    pen = opt._compute_local_penalty(opt._X)
+    far = opt._compute_local_penalty(np.full((1, 2), 123.0))
+    assert np.all(pen < 0.5)  # near/at training points -> penalized
+    assert far[0] == pytest.approx(1.0)  # far away -> no penalty
+    _assert_in_unit_box(opt.suggest())
+
+
+def test_local_penalization_auto_radius():
+    seed_rng(0)
+    opt = _told(local_penalization=True)  # radius=None -> auto
+    pen = opt._compute_local_penalty(np.random.default_rng(0).random((16, 2)))
+    assert pen.shape == (16,)
+    assert np.all((pen >= 0.0) & (pen <= 1.0))
+
+
+def test_local_penalty_without_data_is_neutral():
+    opt = _fast_opt(local_penalization=True)
+    pen = opt._compute_local_penalty(np.zeros((4, 2)))
+    np.testing.assert_array_equal(pen, np.ones(4))
+
+
+# ── Priors ───────────────────────────────────────────────────────────────
+
+def test_theta_prior_paths():
+    seed_rng(0)
+    opt = _told(theta_prior="dsp", dsp_sigma=0.5)
+    _assert_in_unit_box(opt.suggest())
+    n_th = opt._gp.n_theta
+    opt.set_theta_prior(np.zeros(n_th), np.ones(n_th))
+    opt.refit(n_restarts=1)
+    opt.clear_prior()
+    opt.refit(n_restarts=1)
+    _assert_in_unit_box(opt.suggest())
+
+
+# ── Failure and recovery ─────────────────────────────────────────────────
+
+def test_predict_raises_after_failed_fit_and_refit_recovers():
+    seed_rng(0)
+    opt = _told()
+    opt._gp._fit_failed = True  # simulate a numerically failed (re)fit
+    with pytest.raises(RuntimeError, match="failed"):
+        opt.predict(np.array([[0.5, 0.5]]))
+    with pytest.raises(RuntimeError, match="failed"):
+        opt.suggest()
+    opt.refit(n_restarts=1)  # a successful full refit restores the model
+    mu, _ = opt.predict(np.array([[0.5, 0.5]]))
+    assert np.isfinite(mu[0])
+
+
+# ── Determinism and properties ───────────────────────────────────────────
+
+def test_full_loop_is_seed_deterministic():
+    def run():
+        seed_rng(42)
+        opt = _fast_opt(seed=5)
+        X, y = _make_data(n=8)
+        opt.tell(X, y)
+        pts = []
+        for _ in range(4):
+            x = opt.suggest()
+            pts.append(x.copy())
+            opt.tell_one(x, float(_quad(x)[0]))
+        return np.array(pts)
+
+    np.testing.assert_array_equal(run(), run())
+
+
+def test_properties_reflect_model_state():
+    seed_rng(0)
+    opt = _told(ard_mode="isotropic")
+    assert opt.n_train == 12
+    assert opt.ard_mode == "isotropic"
+    assert opt.theta.shape == (opt._gp.n_theta,)
+    assert opt.noise_var >= 0.0
+    d = opt.loo_diagnostics()
+    assert np.isfinite(d["loo_rmse"])
