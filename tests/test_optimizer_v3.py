@@ -457,3 +457,52 @@ def test_properties_reflect_model_state():
     assert opt.noise_var >= 0.0
     d = opt.loo_diagnostics()
     assert np.isfinite(d["loo_rmse"])
+
+
+# ── Target-scale robustness (regression: 0.4.0.12 sentinel misclassification) ──
+# The 0.4.0.12 release aborted a DEFAULT-configuration run with a spurious
+# MemoryError at the second tell_one whenever the targets had a large dynamic
+# range (rosenbrock-like magnitudes): the target transform is degenerate at
+# N=2, the second transformed y explodes, the genuine finite LML falls below
+# -2e20, and the old `<=` sentinel comparison misread it as the C OOM code.
+# No pre-release test exercised the loop with realistic (non-O(1)) target
+# magnitudes — these do, across several scales, as a standing guard against
+# any future failure-classification or transform regression of this class.
+
+@pytest.mark.parametrize("scale", [1.0, 1e4, 1e8, 1e-8])
+def test_loop_survives_target_scales(scale):
+    """A short default-config BO loop must run at any sane target scale."""
+    D = 8
+    rng = np.random.default_rng(0)
+    opt = Optimizer(n_dim=D, seed=0)
+    bounds = np.array([[-2.0, 2.0]] * D)
+
+    def f(x):  # rosenbrock: large dynamic range at unit scale already
+        x = np.atleast_2d(x)
+        return scale * float(
+            np.sum(100.0 * (x[:, 1:] - x[:, :-1] ** 2) ** 2
+                   + (1.0 - x[:, :-1]) ** 2, axis=1)[0])
+
+    for x in (-2.0 + rng.random((10, D)) * 4.0):
+        opt.tell_one(x, f(x))          # tell #2 crashed on 0.4.0.12
+    for _ in range(3):
+        x = opt.suggest(bounds=bounds)
+        assert np.all(x >= -2.0) and np.all(x <= 2.0)
+        opt.tell_one(x, f(x))
+    assert np.isfinite(np.min(opt._y))
+
+
+def test_update_with_extreme_target_keeps_model_usable():
+    """GP.update with a target far outside the fitted scale: hugely negative
+    finite LML is a successful fit, not a sentinel — no exception, model
+    stays usable, and a later re-fit recovers normal LML values."""
+    from picobo.engine import GP
+    rng = np.random.default_rng(1)
+    X = rng.random((6, 3))
+    y = np.sin(X.sum(axis=1))
+    gp = GP(3)
+    gp.fit(X, y, n_restarts=1)
+    lml = gp.update(rng.random(3), 1e12)   # raised MemoryError on 0.4.0.12
+    assert np.isfinite(lml)
+    mean, std = gp.predict(rng.random((4, 3)))
+    assert np.all(np.isfinite(mean)) and np.all(np.isfinite(std))

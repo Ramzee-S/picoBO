@@ -380,6 +380,30 @@ def test_record_fit_result_marks_and_warns_on_sentinel(fitted_gp):
         fitted_gp._record_fit_result(1.0, "fit")
 
 
+def test_catastrophic_finite_lml_is_not_a_sentinel(fitted_gp):
+    """A genuine, hugely negative finite LML (successful factorization on a
+    terribly scaled target — e.g. an update against a degenerate target
+    transform early in an Optimizer run) must NOT be misread as a C failure
+    code. Regression: `<=` sentinel comparisons classified any lml below
+    -2e20 as OOM, turning such fits into spurious MemoryErrors (reachable
+    from Optimizer.tell_one at N=2 on targets with large dynamic range,
+    e.g. rosenbrock at D=8; observed lml ~ -7.6e21)."""
+    # Classification level: far-below-sentinel finite values are successes.
+    for v in (-2.1e20, -1e21, -7.6e21, -1e300):
+        out = fitted_gp._record_fit_result(v, "update")
+        assert out == v
+        assert fitted_gp._fit_failed is False
+    # End-to-end: a huge-magnitude appended target drives lml ~ -1e21 while
+    # the factorization itself is fine. Must not raise, model stays usable.
+    gp = GP(2)
+    gp.fit(np.array([[0.0, 0.0], [1.0, 1.0]]), np.array([0.0, 1.0]),
+           n_restarts=1)
+    lml = gp.update(np.array([0.5, 0.5]), 1e12)
+    assert np.isfinite(lml)
+    mean, _ = gp.predict(np.array([[0.25, 0.25]]))
+    assert np.all(np.isfinite(mean))
+
+
 PREDICT_AND_ACQ = PREDICT_METHODS + ACQ_METHODS + ["ei_value_grad",
                                                    "optimize_ei", "optimize_lcb"]
 

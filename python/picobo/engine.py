@@ -440,13 +440,21 @@ class GP:
         until a successful (re)fit. Returns ``lml`` unchanged so callers keep
         their existing return contract.
         """
-        if np.isfinite(lml) and lml <= self._FIT_OOM_SENTINEL:
+        # The sentinels are EXACT constants returned by the C layer (both are
+        # exactly representable doubles), so match them by equality: a
+        # genuine, catastrophically negative finite LML (e.g. an update
+        # against a degenerate target transform early in a run can yield
+        # ~-1e21) is a successful factorization, not a C failure code, and
+        # must not be misclassified as OOM / numerical failure. (Bug fixed
+        # post-0.4.0.12: `<=` here turned such fits into spurious
+        # MemoryErrors.)
+        if lml == self._FIT_OOM_SENTINEL:
             raise MemoryError(
                 f"picobo.GP.{where}: could not allocate memory to grow the "
                 "model. The previous fit (if any) is unchanged and remains "
                 "usable."
             )
-        if not np.isfinite(lml) or lml <= self._FIT_FAIL_SENTINEL:
+        if not np.isfinite(lml) or lml == self._FIT_FAIL_SENTINEL:
             self._fit_failed = True
             warnings.warn(
                 f"picobo.GP.{where}: Cholesky decomposition failed; the model "

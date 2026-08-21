@@ -4,6 +4,32 @@ All notable changes to picoBO are documented here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 semantic versioning.
 
+## [0.4.0.13] - 2026-08-21
+
+Patch release: one bugfix over 0.4.0.12, plus regression tests.
+
+### Fixed
+- **Spurious `MemoryError`/failure-marking on catastrophically negative but
+  genuine log-marginal-likelihoods (affects released 0.4.0.12).** The Python
+  boundary classified C fit/update results with `<=` against the failure
+  sentinels (-1e20 numerical, -2e20 out-of-memory), so a *successful*
+  factorization whose true LML fell below -2e20 — reachable from
+  `Optimizer.tell_one` at N=2 on targets with a large dynamic range (the
+  early target transform is degenerate; e.g. rosenbrock at D=8 yields
+  lml ~ -7.6e21) — raised `MemoryError` and aborted the run. The sentinels
+  are exact constants and are now matched by equality; hugely negative
+  finite LMLs are treated as the successful fits they are.
+
+### Tests
+- Sentinel-classification regression tests (values below the sentinels are
+  successes; exact sentinels still raise/warn) and an end-to-end
+  `GP.update` extreme-target test.
+- **Loop-level target-scale guards** (the class of test whose absence let
+  the bug ship): a short default-configuration BO loop on a
+  rosenbrock-shaped objective at target scales 1, 1e4, 1e8 and 1e-8 must
+  complete, and `GP.update` far outside the fitted scale must leave the
+  model usable.
+
 ## [0.4.0.12] - 2026-08-21
 
 Post-0.4.0.11 follow-ups from a second review pass.
