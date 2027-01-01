@@ -150,6 +150,8 @@ set(PICOBO_SOURCES
     src/predict.c
     src/acquisition.c
     src/acq_opt.c
+    src/acq_cache.c
+    src/acq_grad_batch.c
     src/sobol.c
     src/noise_opt.c
     src/loo.c
@@ -243,13 +245,14 @@ else()
     install(FILES include/picobo.h DESTINATION include)
 endif()
 
-# Native C tests (direct C-ABI, no Python). Built for dev/CI only (skipped in
-# wheel builds — scikit-build-core defines SKBUILD — since a wheel ships no test
-# binaries). Registered with CTest so `ctest` runs them and the ASan/UBSan CI job
-# can execute them under the sanitizers. They link the SHARED picobo target (not
-# picobo_static): the shared library resolves BLAS internally and exports the
-# internal kernel symbols that test_kernel exercises, avoiding a static
-# link-order problem between the bundled L-BFGS-B and a symbol-prefixed BLAS.
+# Native C tests (direct C-ABI, no Python). Built for development and CI only
+# (skipped in wheel builds — scikit-build-core defines SKBUILD — since a wheel
+# ships no test binaries). Registered with CTest so `ctest` runs them and the
+# ASan/UBSan CI job can execute them under the sanitizers. They link the SHARED
+# picobo target (not picobo_static): the shared library resolves BLAS
+# internally and exports the internal kernel symbols that test_kernel
+# exercises, avoiding a static link-order problem between the bundled L-BFGS-B
+# and a symbol-prefixed BLAS.
 if(NOT DEFINED SKBUILD AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gp.c")
     enable_testing()
 

@@ -1,4 +1,4 @@
-"""Tests for the P1 speed options (see _speedup_analysis_plan.md):
+"""Tests for the speed options:
 
   * candidate_sampler: sobol / halton / uniform / lhs screening for the
     C-level EI optimizer and the v3 Optimizer
@@ -91,7 +91,8 @@ def test_optimizer_rejects_unknown_sampler():
 def test_optimizer_suggest_with_sampler(sampler):
     d = 2
     X, y = _seeded_data(20, d, 10)
-    opt = Optimizer(d, n_restarts=2, candidate_sampler=sampler)
+    # stock configuration (EI/TS alternation pattern this test relies on)
+    opt = Optimizer(d, n_restarts=2, candidate_sampler=sampler, preset=None)
     opt.tell(X, y)
     x = opt.suggest()
     assert x.shape == (d,) and np.all(x >= 0) and np.all(x <= 1)
@@ -128,7 +129,7 @@ def test_candidates_rejects_bad_value():
 
 def test_auto_refit_interval_schedule_values():
     # floor of 5: small-N behavior matches the default fixed interval, the
-    # schedule only relaxes as N grows (ws2 validation: n//8 < 5 at tiny N
+    # schedule only relaxes as N grows (benchmarked: n//8 < 5 at tiny N
     # caused MORE refits than default and a 0.8x slowdown at D=2)
     opt = Optimizer(3, refit_interval="auto")
     for n, expected in [(0, 5), (7, 5), (16, 5), (40, 5), (48, 6), (100, 12),

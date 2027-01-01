@@ -233,11 +233,19 @@ class GP:
         # Usability state: set True by a failed fit/update (Cholesky sentinel),
         # which then makes predict/acquisition raise until a successful (re)fit.
         self._fit_failed = False
+        # Staleness state: set True when a parameter setter (set_theta,
+        # set_noise, ...) changes the model AFTER data were fitted, so the
+        # cached decomposition no longer matches the parameters. Predictions
+        # and acquisitions raise until recompute() or a (re)fit.
+        self._stale = False
         _c.gp_set_noise(self._ptr, c_double(noise))
         if ard_mode != "full":
             _c.gp_set_ard_mode(self._ptr, c_int(ARD_MODES[ard_mode]))
         if learn_noise:
-            _c.gp_set_learn_noise(self._ptr, c_int(1))
+            if _c.gp_set_learn_noise(self._ptr, c_int(1)) != 0:
+                raise MemoryError(
+                    "picobo.GP: could not allocate the learn_noise "
+                    "hyperparameter arrays")
 
     def __del__(self):
         if hasattr(self, "_ptr") and self._ptr:
@@ -250,9 +258,37 @@ class GP:
         """Enable/disable input X normalization to [0,1]^D."""
         _c.gp_set_normalize(self._ptr, c_int(1 if normalize else 0))
 
+    def set_screen_cache(self, enable=True):
+        """EXPERIMENTAL: enable the acquisition screen K* cache.
+
+        When on, the C suggest paths (:meth:`optimize_ei`,
+        :meth:`optimize_lcb`, :meth:`optimize_ei_two_stage`) reuse the
+        static candidate set's cross-kernel across calls, appending one
+        row per new training point instead of rebuilding the O(N*M*D)
+        kernel matrix every call. Deterministic samplers only
+        ('sobol'/'halton'; other samplers silently use the uncached
+        path). Results are bit-identical to the uncached path for
+        Matern kernels and ARD RBF; the isotropic-RBF BLAS path may
+        differ by ~1 ulp on appended rows. Default off.
+
+        Experimental: may change or be removed.
+        """
+        _c.gp_set_screen_cache(self._ptr, c_int(1 if enable else 0))
+
+    @property
+    def screen_cache_enabled(self):
+        """EXPERIMENTAL: whether the screen K* cache is enabled."""
+        return bool(_c.gp_get_screen_cache(self._ptr))
+
     def set_noise(self, noise_var):
+        """Set the scalar observation-noise variance.
+
+        On a fitted model this invalidates the cached decomposition: call
+        :meth:`recompute` (or re-fit) before predicting.
+        """
         noise_var = _as_variance(noise_var, "noise_var")
         _c.gp_set_noise(self._ptr, c_double(noise_var))
+        self._mark_params_changed()
 
     # ── Fixed per-point observation noise (opt-in) ────────────
     # Stochastic-kriging / FixedNoiseGP pattern: a KNOWN variance per
@@ -298,11 +334,13 @@ class GP:
         ret = _c.gp_set_noise_vector(self._ptr, _ptr(nv), c_int(nv.size))
         if ret != 0:
             raise ValueError("gp_set_noise_vector rejected the input")
+        self._mark_params_changed()
 
     def clear_noise_vector(self):
         """Remove the fixed per-point noise vector (back to scalar-only)."""
         if _lib._HAS_NOISE_VECTOR:
             _c.gp_clear_noise_vector(self._ptr)
+            self._mark_params_changed()
 
     def get_noise_vector(self):
         """Active per-point noise terms (length ``n_train``), or ``None``."""
@@ -324,9 +362,21 @@ class GP:
         When enabled, appends log(σn) to the theta vector and optimizes
         it jointly with kernel hyperparameters. A LogNormal(-6, 1.5) prior
         on σn² prevents noise from drifting on noiseless data.
+
+        Raises ``MemoryError`` if the resized hyperparameter arrays could
+        not be allocated; the model (native and Python state) is unchanged.
+        On a fitted model a successful change invalidates the cached
+        decomposition: call :meth:`recompute` (or re-fit) before predicting.
         """
-        _c.gp_set_learn_noise(self._ptr, c_int(1 if flag else 0))
+        if _c.gp_set_learn_noise(self._ptr, c_int(1 if flag else 0)) != 0:
+            raise MemoryError(
+                "picobo.GP.set_learn_noise: could not allocate the resized "
+                "hyperparameter arrays; the model is unchanged."
+            )
+        changed = self._learn_noise != bool(flag)
         self._learn_noise = bool(flag)
+        if changed:
+            self._mark_params_changed()
 
     @property
     def noise_var(self):
@@ -350,8 +400,14 @@ class GP:
         _c.gp_set_use_cg(self._ptr, c_int(1 if use_cg else 0))
 
     def set_theta(self, theta):
+        """Set the hyperparameter vector (log-space, length ``n_theta``).
+
+        On a fitted model this invalidates the cached decomposition: call
+        :meth:`recompute` (or re-fit) before predicting.
+        """
         theta = _as_theta_vector(theta, self.n_theta, "theta")
         _c.gp_set_theta(self._ptr, _ptr(theta))
+        self._mark_params_changed()
 
     def get_theta(self):
         n = _c.gp_get_n_theta(self._ptr)
@@ -387,6 +443,7 @@ class GP:
         ret = _c.gp_set_ard_mode(self._ptr, c_int(ARD_MODES[mode]))
         if ret != 0:
             raise ValueError(f"Failed to set ARD mode '{mode}' (groups not set?)")
+        self._mark_params_changed()
 
     def get_lengthscales(self):
         ls = np.empty(self._n_dim, dtype=np.float64)
@@ -454,6 +511,10 @@ class GP:
                 "model. The previous fit (if any) is unchanged and remains "
                 "usable."
             )
+        # Any completed fit/update attempt supersedes parameter staleness
+        # (the decomposition was rebuilt from the current parameters, whether
+        # or not the factorization succeeded).
+        self._stale = False
         if not np.isfinite(lml) or lml == self._FIT_FAIL_SENTINEL:
             self._fit_failed = True
             warnings.warn(
@@ -473,7 +534,7 @@ class GP:
 
         Only a fit/update that hit the Cholesky sentinel sets this state; a
         never-fitted model is left alone (its behavior is unchanged), so this
-        turns the review's "silently unusable model returns garbage" case into a
+        turns a silently unusable model (which would return garbage) into a
         clear error without affecting valid flows.
         """
         if self._fit_failed:
@@ -483,6 +544,31 @@ class GP:
                 "predictions. Re-fit with a larger `noise`, fewer near-duplicate "
                 "points, or input normalization before predicting."
             )
+        self._raise_if_stale()
+
+    def _raise_if_stale(self):
+        """Guard against a silently inconsistent cached decomposition.
+
+        Parameter setters (``set_theta``, ``set_noise``, ``set_noise_vector``,
+        ``clear_noise_vector``, ``set_learn_noise``, ``set_ard_mode``) change
+        the model WITHOUT rebuilding the fitted Cholesky decomposition, so a
+        fitted model would otherwise combine new parameters with a
+        decomposition built under the old ones. Rather than returning such
+        internally inconsistent predictions, the model raises here until
+        :meth:`recompute` or a (re)fit rebuilds the decomposition.
+        """
+        if self._stale:
+            raise RuntimeError(
+                "picobo.GP: model parameters were changed after fitting "
+                "(set_theta/set_noise/set_noise_vector/set_learn_noise/"
+                "set_ard_mode), so the cached decomposition is stale. Call "
+                "recompute() or re-fit before predicting."
+            )
+
+    def _mark_params_changed(self):
+        """Called by parameter setters: invalidate the fit if data exist."""
+        if self.n_train > 0:
+            self._stale = True
 
     def fit(self, X, y, n_restarts=3, noise_var=None):
         """Fit the GP: optimize hyperparameters and factorize the kernel.
@@ -520,8 +606,9 @@ class GP:
     def fit_adaptive(self, X, y, n_restarts=3):
         """Fit with adaptive restart count: fewer restarts at large N.
 
-        At small N (<50) restarts are cheap so we use the full count.
-        At large N (>=200) each restart is expensive, so we reduce.
+        At small N (<50) restarts are cheap so we use the full count
+        (at least 3). As N grows each restart gets expensive, so we reduce: at most 2
+        restarts below N = 150, 1 restart from N = 150, none from N = 300.
         Quality is preserved because with enough data the likelihood
         landscape has fewer local optima.
         """
@@ -543,7 +630,8 @@ class GP:
                         _ptr(y), c_int(nr))
         return self._record_fit_result(lml, "fit_adaptive")
 
-    def fit_warm(self, X, y, n_restarts=1, noise_var=None):
+    def fit_warm(self, X, y, n_restarts=1, noise_var=None, max_iter=None,
+                 factr=0.0, pgtol=0.0):
         """Refit hyperparameters warm-started from the current solution.
 
         Cheaper than :meth:`fit` when the data has changed only slightly
@@ -552,7 +640,17 @@ class GP:
         of warm refits cannot stay trapped in a stale local optimum
         (``theta_init_heuristic`` is never re-run either way). Optional
         ``noise_var`` (length N) sets fixed per-point noise as in
-        :meth:`fit`. Returns the log marginal likelihood.
+        :meth:`fit`.
+
+        ``max_iter`` caps the L-BFGS-B iterations per restart. Default
+        ``None`` uses the standard warm-refit cap (50). A small value (e.g.
+        5) drives the *amortized* refit policy: warm-started from the
+        one-step-stale theta, a few iterations track the optimum, so a
+        bounded refit can run every suggest instead of a full refit every
+        ``refit_interval`` tells. ``factr``/``pgtol`` (only honored together
+        with ``max_iter``) loosen the L-BFGS-B convergence tolerances for
+        such tracking refits; <= 0 keeps the standard quality tolerances
+        (1e4 / 1e-6). Returns the log marginal likelihood.
         """
         n_restarts = _as_count(n_restarts, "n_restarts", 0)
         X, y, N = _validate_fit_xy(X, y, self._n_dim)
@@ -560,7 +658,14 @@ class GP:
         if noise_var is not None:
             self.set_noise_vector(self._noise_vector_arg(noise_var, N))
         apply_for_n(N)
-        if n_restarts <= 1:
+        if max_iter is not None:
+            max_iter = _as_count(max_iter, "max_iter", 1)
+            nr = n_restarts if n_restarts >= 1 else 1
+            lml = _c.gp_fit_warm_restarts_maxiter(
+                self._ptr, _ptr(X), c_int(N), c_int(D), _ptr(y),
+                c_int(nr), c_int(max_iter),
+                c_double(float(factr)), c_double(float(pgtol)))
+        elif n_restarts <= 1:
             lml = _c.gp_fit_warm(self._ptr, _ptr(X), c_int(N), c_int(D),
                                  _ptr(y))
         else:
@@ -576,6 +681,9 @@ class GP:
         new point's fixed per-point noise term (see :meth:`set_noise_vector`).
         Returns the updated log marginal likelihood.
         """
+        # A rank-1 update extends the existing decomposition, so it must not
+        # run on one that no longer matches the parameters.
+        self._raise_if_stale()
         x_new = np.ascontiguousarray(x_new, dtype=np.float64).ravel()
         if x_new.size != self._n_dim:
             raise ValueError(
@@ -599,6 +707,7 @@ class GP:
         Optional ``noise_var`` (length B, opt-in) gives each new point's
         fixed per-point noise term (see :meth:`set_noise_vector`).
         """
+        self._raise_if_stale()
         X_new, y_new, B = _validate_fit_xy(X_new, y_new, self._n_dim)
         if noise_var is not None:
             nv = self._noise_vector_arg(noise_var, B)
@@ -610,7 +719,30 @@ class GP:
         return self._record_fit_result(lml, "update_batch")
 
     def recompute(self):
-        _c.gp_recompute(self._ptr)
+        """Rebuild the decomposition from the CURRENT parameters and data.
+
+        Required after :meth:`set_theta` / :meth:`set_noise` /
+        :meth:`set_noise_vector` / :meth:`set_learn_noise` /
+        :meth:`set_ard_mode` on a fitted model. On success the model is
+        fully consistent again. If the factorization fails, the standard
+        numerical-failure policy applies: a ``RuntimeWarning`` is emitted
+        and predict/acquisition calls raise until a successful
+        :meth:`recompute` or (re)fit.
+        """
+        if _c.gp_recompute(self._ptr) != 0:
+            self._fit_failed = True
+            warnings.warn(
+                "picobo.GP.recompute: Cholesky decomposition failed with the "
+                "current parameters; the model is not usable and "
+                "predict/acquisition calls will raise until a successful "
+                "recompute() or (re)fit. This usually means a numerically "
+                "singular kernel matrix -- try a larger `noise`, fewer "
+                "near-duplicate points, or input normalization.",
+                RuntimeWarning, stacklevel=2,
+            )
+        else:
+            self._fit_failed = False
+        self._stale = False
 
     def truncate(self, n):
         """Roll the training set back to its first ``n`` points and rebuild.
@@ -619,6 +751,9 @@ class GP:
         full re-fit: keeps the current hyperparameters and ``y_mean``, so it is
         cheaper than :meth:`fit` and introduces no hyperparameter drift.
         """
+        # Truncation reuses the existing Cholesky factor, so it must not run
+        # on a decomposition that no longer matches the parameters.
+        self._raise_if_stale()
         return _c.gp_truncate(self._ptr, c_int(int(n)))
 
     def set_refit_strategy(self, strategy, interval=5):
@@ -755,15 +890,88 @@ class GP:
 
     # ── Acquisition ───────────────────────────────────────────
 
+    @staticmethod
+    def _check_acq_status(ret, where):
+        """Map a GP_STATUS_* return to the documented failure policy.
+
+        A resource failure raises ``MemoryError`` instead of surfacing a
+        plausible-looking (formerly all-zero) acquisition surface.
+        """
+        if ret == 0:
+            return
+        if ret == -2:   # GP_STATUS_ENOMEM
+            raise MemoryError(
+                f"picobo.GP.{where}: could not allocate the native "
+                "evaluation workspace")
+        raise RuntimeError(
+            f"picobo.GP.{where}: native evaluation failed (invalid "
+            "arguments or no successful fit)")
+
     def acquisition_ei(self, X_cand, f_best):
         self._raise_if_fit_failed()
         X_cand = _as_test_matrix(X_cand, self._n_dim, name="X_cand")
         f_best = _as_finite_scalar(f_best, "f_best")
         M = X_cand.shape[0]
         ei = np.empty(M, dtype=np.float64)
-        _c.gp_acquisition_ei(self._ptr, _ptr(X_cand), c_int(M),
-                             c_double(f_best), _ptr(ei))
+        if M == 0:
+            return ei
+        ret = _c.gp_acquisition_ei(self._ptr, _ptr(X_cand), c_int(M),
+                                   c_double(f_best), _ptr(ei))
+        self._check_acq_status(ret, "acquisition_ei")
         return ei
+
+    def acquisition_ei_grad(self, X_cand, f_best):
+        """EXPERIMENTAL: batched EI values AND analytic gradients.
+
+        One BLAS-3 pass over all ``M`` candidates (2 dtrsm + 2 dgemm in C).
+        Returns ``(ei, grad)`` where ``ei`` has shape ``(M,)`` and ``grad``
+        has shape ``(M, n_dim)`` — ``grad[m]`` is ``d(EI)/dx`` at candidate
+        ``m`` in the original input space. Values match
+        :meth:`acquisition_ei`; per-point gradients match
+        :meth:`ei_value_grad`. Cost is ~2x a value-only screen.
+
+        Experimental: may change or be removed.
+        """
+        self._raise_if_fit_failed()
+        X_cand = _as_test_matrix(X_cand, self._n_dim, name="X_cand")
+        f_best = _as_finite_scalar(f_best, "f_best")
+        M = X_cand.shape[0]
+        ei = np.empty(M, dtype=np.float64)
+        grad = np.empty((M, self._n_dim), dtype=np.float64, order="F")
+        if M == 0:
+            return ei, grad
+        ret = _c.gp_acquisition_ei_grad(self._ptr, _ptr(X_cand), c_int(M),
+                                        c_double(f_best), _ptr(ei), _ptr(grad))
+        self._check_acq_status(ret, "acquisition_ei_grad")
+        return ei, grad
+
+    def posterior_grad_batch(self, X_test):
+        """EXPERIMENTAL: batched posterior mean/std AND their gradients.
+
+        One BLAS-3 pass over all ``M`` points. Returns
+        ``(mu, std, dmu, dstd)`` with shapes ``(M,)``, ``(M,)``,
+        ``(M, n_dim)``, ``(M, n_dim)`` — gradients are w.r.t. ``x`` in the
+        original input space, with ``dstd = 0`` where ``std < 1e-12``.
+        This is the modular screening primitive: acquisition scores
+        (UCB potentials, sigma-gradient exploration credits, ...) can be
+        assembled from these in NumPy without further C changes.
+
+        Experimental: may change or be removed.
+        """
+        self._raise_if_fit_failed()
+        X_test = _as_test_matrix(X_test, self._n_dim, name="X_test")
+        M = X_test.shape[0]
+        mu = np.empty(M, dtype=np.float64)
+        std = np.empty(M, dtype=np.float64)
+        dmu = np.empty((M, self._n_dim), dtype=np.float64, order="F")
+        dstd = np.empty((M, self._n_dim), dtype=np.float64, order="F")
+        if M == 0:
+            return mu, std, dmu, dstd
+        ret = _c.gp_posterior_grad_batch(self._ptr, _ptr(X_test), c_int(M),
+                                         _ptr(mu), _ptr(std), _ptr(dmu),
+                                         _ptr(dstd))
+        self._check_acq_status(ret, "posterior_grad_batch")
+        return mu, std, dmu, dstd
 
     def ei_value_grad(self, x, f_best):
         """Expected Improvement and its analytical gradient at a single point.
@@ -821,6 +1029,48 @@ class GP:
             raise MemoryError("gp_optimize_ei: candidate allocation failed")
         return x_best, val
 
+    def optimize_ei_two_stage(self, lb, ub, f_best, n_candidates=4096,
+                              n_stage2=256, n_local_starts=5,
+                              max_lbfgs_iter=20, sampler="sobol"):
+        """EXPERIMENTAL: two-stage EI maximization in C.
+
+        Stage 1 screens ``n_candidates`` quasi-random points by posterior
+        MEAN only (skips the O(N^2 M) triangular solve), stage 2 evaluates
+        full EI on the ``n_stage2`` lowest-mean candidates (clamped to the
+        screen size) and refines from the top ``n_local_starts`` with
+        L-BFGS-B. Deterministic candidate sets, like :meth:`optimize_ei`.
+        Returns ``(x_best, ei_best)``.
+
+        Experimental: may change or be removed.
+        """
+        self._raise_if_fit_failed()
+        lb, ub = _as_bounds(lb, ub, self._n_dim)
+        f_best = _as_finite_scalar(f_best, "f_best")
+        n_candidates = _as_count(n_candidates, "n_candidates", 1)
+        n_stage2 = _as_count(n_stage2, "n_stage2", 1)
+        n_local_starts = _as_count(n_local_starts, "n_local_starts", 0)
+        max_lbfgs_iter = _as_count(max_lbfgs_iter, "max_lbfgs_iter", 0)
+        x_best = np.empty(self._n_dim, dtype=np.float64)
+        try:
+            samp = self.ACQ_SAMPLERS[sampler]
+        except KeyError:
+            raise ValueError(
+                f"sampler must be one of {sorted(self.ACQ_SAMPLERS)}, "
+                f"got {sampler!r}") from None
+        val = _c.gp_optimize_ei_two_stage(self._ptr, _ptr(lb), _ptr(ub),
+                                          c_double(f_best),
+                                          c_int(n_candidates),
+                                          c_int(n_stage2),
+                                          c_int(n_local_starts),
+                                          c_int(max_lbfgs_iter), c_int(samp),
+                                          _ptr(x_best))
+        if np.isnan(val):
+            # Arguments were validated above, so NAN means the C optimizer
+            # could not allocate its candidate buffers.
+            raise MemoryError(
+                "gp_optimize_ei_two_stage: candidate allocation failed")
+        return x_best, val
+
     def optimize_lcb(self, lb, ub, kappa=2.0, n_candidates=2048,
                      n_local_starts=5, max_lbfgs_iter=20):
         """Minimize LCB(x) = mu - kappa*sigma in C. Returns ``(x_best, lcb_best)``."""
@@ -845,8 +1095,11 @@ class GP:
         kappa = _as_finite_scalar(kappa, "kappa")
         M = X_cand.shape[0]
         lcb = np.empty(M, dtype=np.float64)
-        _c.gp_acquisition_lcb(self._ptr, _ptr(X_cand), c_int(M),
-                              c_double(kappa), _ptr(lcb))
+        if M == 0:
+            return lcb
+        ret = _c.gp_acquisition_lcb(self._ptr, _ptr(X_cand), c_int(M),
+                                    c_double(kappa), _ptr(lcb))
+        self._check_acq_status(ret, "acquisition_lcb")
         return lcb
 
     def acquisition_pi(self, X_cand, f_best):
@@ -855,8 +1108,11 @@ class GP:
         f_best = _as_finite_scalar(f_best, "f_best")
         M = X_cand.shape[0]
         pi = np.empty(M, dtype=np.float64)
-        _c.gp_acquisition_pi(self._ptr, _ptr(X_cand), c_int(M),
-                             c_double(f_best), _ptr(pi))
+        if M == 0:
+            return pi
+        ret = _c.gp_acquisition_pi(self._ptr, _ptr(X_cand), c_int(M),
+                                   c_double(f_best), _ptr(pi))
+        self._check_acq_status(ret, "acquisition_pi")
         return pi
 
     # ── Diagnostics ───────────────────────────────────────────

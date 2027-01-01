@@ -1,6 +1,6 @@
 """Using the raw Gaussian process (fitting, prediction, diagnostics).
 
-Reach for `GP` directly when you want a fast GP regressor rather than the full
+Reach for `GP` directly when you want a GP regressor rather than the full
 BO loop -- e.g. as a surrogate inside your own optimizer or for interpolation.
 
 Run:  python examples/03_low_level_gp.py

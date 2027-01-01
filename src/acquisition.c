@@ -48,20 +48,25 @@ normal_cdf(double x)
  *
  * When sigma(x) is negligible (< 1e-12), the EI reduces to the
  * deterministic improvement max(f_best - mu(x), 0).
+ *
+ * Returns GP_STATUS_OK, GP_STATUS_EINVAL on M <= 0, or GP_STATUS_ENOMEM
+ * if the prediction workspace could not be allocated. On any nonzero
+ * status ei_out is left untouched — a resource failure must not surface
+ * as a plausible all-zero acquisition surface.
  */
-void
+int
 gp_acquisition_ei(const gp_model_t* model,
                   const double* X_cand, int M,
                   double f_best, double* ei_out)
 {
+    if (M <= 0)
+        return GP_STATUS_EINVAL;
     double* mean = (double*)malloc((size_t)M * sizeof(double));
     double* std  = (double*)malloc((size_t)M * sizeof(double));
     if (!mean || !std) {
         free(mean);
         free(std);
-        for (int m = 0; m < M; m++)
-            ei_out[m] = 0.0;
-        return;
+        return GP_STATUS_ENOMEM;
     }
 
     gp_predict(model, X_cand, M, mean, std);
@@ -80,6 +85,42 @@ gp_acquisition_ei(const gp_model_t* model,
 
     free(mean);
     free(std);
+    return GP_STATUS_OK;
+}
+
+/* EXPERIMENTAL (screen K* cache): EI over a prebuilt K(X_train, X_cand)
+ * (see gp_predict_prebuilt). Transform identical to gp_acquisition_ei.
+ * Returns 0, or -1 on allocation failure (ei_out untouched; caller
+ * falls back to the uncached path). */
+int
+gp_acquisition_ei_prebuilt(const gp_model_t* model, int M,
+                           const double* kstar, int ldk,
+                           double f_best, double* ei_out)
+{
+    double* mean = (double*)malloc((size_t)M * sizeof(double));
+    double* std  = (double*)malloc((size_t)M * sizeof(double));
+    if (!mean || !std ||
+        gp_predict_prebuilt(model, M, kstar, ldk, mean, std) != 0) {
+        free(mean);
+        free(std);
+        return -1;
+    }
+
+    for (int m = 0; m < M; m++) {
+        double improvement = f_best - mean[m];
+
+        if (std[m] < 1e-12) {
+            ei_out[m] = fmax(improvement, 0.0);
+        } else {
+            double z = improvement / std[m];
+            ei_out[m] = improvement * normal_cdf(z)
+                      + std[m] * normal_pdf(z);
+        }
+    }
+
+    free(mean);
+    free(std);
+    return 0;
 }
 
 /* ── gp_acquisition_lcb ──────────────────────────────────────────────
@@ -89,20 +130,23 @@ gp_acquisition_ei(const gp_model_t* model,
  *
  * Lower values of LCB are preferred; the minimizer selects the
  * candidate with the smallest LCB value.
+ *
+ * Same status contract as gp_acquisition_ei (outputs untouched on
+ * failure).
  */
-void
+int
 gp_acquisition_lcb(const gp_model_t* model,
                    const double* X_cand, int M,
                    double kappa, double* lcb_out)
 {
+    if (M <= 0)
+        return GP_STATUS_EINVAL;
     double* mean = (double*)malloc((size_t)M * sizeof(double));
     double* std  = (double*)malloc((size_t)M * sizeof(double));
     if (!mean || !std) {
         free(mean);
         free(std);
-        for (int m = 0; m < M; m++)
-            lcb_out[m] = 0.0;
-        return;
+        return GP_STATUS_ENOMEM;
     }
 
     gp_predict(model, X_cand, M, mean, std);
@@ -112,6 +156,31 @@ gp_acquisition_lcb(const gp_model_t* model,
 
     free(mean);
     free(std);
+    return GP_STATUS_OK;
+}
+
+/* EXPERIMENTAL (screen K* cache): LCB over a prebuilt K*. Transform
+ * identical to gp_acquisition_lcb; same contract as the EI variant. */
+int
+gp_acquisition_lcb_prebuilt(const gp_model_t* model, int M,
+                            const double* kstar, int ldk,
+                            double kappa, double* lcb_out)
+{
+    double* mean = (double*)malloc((size_t)M * sizeof(double));
+    double* std  = (double*)malloc((size_t)M * sizeof(double));
+    if (!mean || !std ||
+        gp_predict_prebuilt(model, M, kstar, ldk, mean, std) != 0) {
+        free(mean);
+        free(std);
+        return -1;
+    }
+
+    for (int m = 0; m < M; m++)
+        lcb_out[m] = mean[m] - kappa * std[m];
+
+    free(mean);
+    free(std);
+    return 0;
 }
 
 /* ── gp_acquisition_pi ───────────────────────────────────────────────
@@ -121,20 +190,23 @@ gp_acquisition_lcb(const gp_model_t* model,
  *
  * A small epsilon (1e-12) is added to sigma to avoid division by zero
  * when the GP prediction is deterministic.
+ *
+ * Same status contract as gp_acquisition_ei (outputs untouched on
+ * failure).
  */
-void
+int
 gp_acquisition_pi(const gp_model_t* model,
                   const double* X_cand, int M,
                   double f_best, double* pi_out)
 {
+    if (M <= 0)
+        return GP_STATUS_EINVAL;
     double* mean = (double*)malloc((size_t)M * sizeof(double));
     double* std  = (double*)malloc((size_t)M * sizeof(double));
     if (!mean || !std) {
         free(mean);
         free(std);
-        for (int m = 0; m < M; m++)
-            pi_out[m] = 0.0;
-        return;
+        return GP_STATUS_ENOMEM;
     }
 
     gp_predict(model, X_cand, M, mean, std);
@@ -144,4 +216,5 @@ gp_acquisition_pi(const gp_model_t* model,
 
     free(mean);
     free(std);
+    return GP_STATUS_OK;
 }

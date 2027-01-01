@@ -159,14 +159,26 @@ double hyperopt_lbfgsb(gp_model_t* model, double* theta,
 double hyperopt_multi_restart(gp_model_t* model, int n_restarts,
                               int max_iter)
 {
-    const int n_theta = model->n_theta;
-
     /* Tighter convergence for better hyperparameter quality.
      * factr=1e4 (was 1e7): converges ~2-3 more L-BFGS iterations but
      * produces measurably better lengthscales.
      * pgtol=1e-6 (was 1e-5): tighter gradient criterion. */
-    const double factr = 1e4;
-    const double pgtol = 1e-6;
+    return hyperopt_multi_restart_tol(model, n_restarts, max_iter,
+                                      1e4, 1e-6);
+}
+
+/* As hyperopt_multi_restart, but with caller-chosen L-BFGS-B convergence
+ * tolerances. Looser tolerances (e.g. factr=1e7, pgtol=1e-4) suit the
+ * amortized/bounded refit policy, where each refit only needs to TRACK a
+ * one-step-stale optimum rather than polish it. factr/pgtol <= 0 fall back
+ * to the standard quality tolerances (1e4 / 1e-6). */
+double hyperopt_multi_restart_tol(gp_model_t* model, int n_restarts,
+                                  int max_iter, double factr, double pgtol)
+{
+    const int n_theta = model->n_theta;
+
+    if (factr <= 0.0) factr = 1e4;
+    if (pgtol <= 0.0) pgtol = 1e-6;
 
     /* Save the initial theta for the warm start */
     double* best_theta = (double*)malloc((size_t)n_theta * sizeof(double));

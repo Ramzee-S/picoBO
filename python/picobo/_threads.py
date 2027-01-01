@@ -4,7 +4,7 @@ picoBO targets small evaluation budgets (N < ~500). For those matrix sizes an
 OpenBLAS left at its default — one thread per core — spends more time launching
 and synchronizing threads than doing arithmetic, so a fit can be *slower* on a
 big machine than on a laptop, while also monopolizing cores that are often
-shared with the simulations being optimized. See ``dev/notes`` benchmarks.
+shared with the simulations being optimized.
 
 This module gives picoBO a small, **size-aware** default: it picks the BLAS
 thread count from the training-set size N at each fit, capped well below the
@@ -18,7 +18,7 @@ Benchmarks on both a 14-core and a 104-core machine put the single-process knee
 at ~4 threads for picoBO's target regime (N < ~500): going from 1->2->4 threads
 is a clear win, and 4->16 is flat (and eventually *worse* once threads exceed
 cores). Using every core is consistently the slowest option. See the "BLAS
-threads" section of the README and dev/notes for the measurements.
+threads" section of the README for the measurements.
 
 Parallel benchmarking (many BO loops at once, one per process) is the opposite
 regime: there BLAS threads from different processes contend for the same cores,

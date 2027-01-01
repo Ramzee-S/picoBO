@@ -32,8 +32,7 @@ Please report suspected memory-safety or other security-relevant issues
 **privately** rather than opening a public issue:
 
 - Use GitHub's **"Report a vulnerability"** (Security → Advisories) on the
-  repository, or
-- email the maintainer listed in `CITATION.cff`.
+  repository.
 
 Include a minimal reproducer, the picoBO version, OS/CPU, and how the library was
 built or installed (wheel vs source, and the linked BLAS). We aim to acknowledge

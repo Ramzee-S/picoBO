@@ -105,6 +105,19 @@ static void lhs_generate(double *X_out, int M, int D, int lda) {
     free(perm);
 }
 
+/* Shared candidate generation (also used by acq_cache.c): the exact
+ * per-sampler calls the screen drivers use, [0,1]^D, col-major lda M. */
+void
+acq_generate_candidates(double* X_out, int M, int D, int sampler)
+{
+    switch (sampler) {
+    case GP_ACQ_SAMPLER_HALTON:  halton_generate(X_out, M, D, M, 0); break;
+    case GP_ACQ_SAMPLER_UNIFORM: uniform_generate(X_out, M, D, M);   break;
+    case GP_ACQ_SAMPLER_LHS:     lhs_generate(X_out, M, D, M);       break;
+    default:                     sobol_generate(X_out, M, D, M, 1);  break;
+    }
+}
+
 /* ── Objective descriptor ─────────────────────────────────────── */
 /* The driver minimizes obj(x):
  *   EI mode  : obj = -EI(x)             (params: f_best)
@@ -457,28 +470,61 @@ static double optimize_acq(
         return NAN;
     }
 
-    /* ── Step 1: Screening candidates (see GP_ACQ_SAMPLER_*) ── */
-    switch (sampler) {
-    case GP_ACQ_SAMPLER_HALTON:  halton_generate(X_cand, M, D, M, 0); break;
-    case GP_ACQ_SAMPLER_UNIFORM: uniform_generate(X_cand, M, D, M);   break;
-    case GP_ACQ_SAMPLER_LHS:     lhs_generate(X_cand, M, D, M);       break;
-    default:                     sobol_generate(X_cand, M, D, M, 1);  break;
+    /* ── Step 1: Screening candidates (see GP_ACQ_SAMPLER_*) ──
+     * EXPERIMENTAL: with the screen K* cache enabled (acq_cache.c) the
+     * static candidate set and its cross-kernel come from the cache;
+     * any cache failure falls back to the stock path below, so behavior
+     * can only degrade to the status quo. `cand` is what the later
+     * steps read — either the cache's buffer or the local X_cand. */
+    const double *cand = X_cand;
+    const double *ck = NULL;
+    int cldk = 0;
+    int cached = 0;
+    if (model->screen_cache_enabled) {
+        const double *cc = NULL;
+        if (acq_cache_acquire(model, lb, ub, M, sampler,
+                              &cc, &ck, &cldk) == 0) {
+            cached = 1;
+            cand = cc;
+        }
     }
+    if (!cached) {
+        acq_generate_candidates(X_cand, M, D, sampler);
 
-    /* Scale [0,1] → [lb, ub] */
-    for (int j = 0; j < D; j++) {
-        double range = ub[j] - lb[j];
-        for (int i = 0; i < M; i++) {
-            X_cand[i + j * M] = lb[j] + X_cand[i + j * M] * range;
+        /* Scale [0,1] → [lb, ub] */
+        for (int j = 0; j < D; j++) {
+            double range = ub[j] - lb[j];
+            for (int i = 0; i < M; i++) {
+                X_cand[i + j * M] = lb[j] + X_cand[i + j * M] * range;
+            }
         }
     }
 
     /* ── Step 2: Batch evaluation (obj_vals: smaller = better) ── */
-    if (obj->is_lcb) {
-        gp_acquisition_lcb(model, X_cand, M, obj->kappa, obj_vals);
-    } else {
-        gp_acquisition_ei(model, X_cand, M, obj->f_best, obj_vals);
-        for (int i = 0; i < M; i++) obj_vals[i] = -obj_vals[i];
+    int evaluated = 0;
+    if (cached) {
+        if (obj->is_lcb) {
+            evaluated = (gp_acquisition_lcb_prebuilt(
+                model, M, ck, cldk, obj->kappa, obj_vals) == 0);
+        } else if (gp_acquisition_ei_prebuilt(
+                model, M, ck, cldk, obj->f_best, obj_vals) == 0) {
+            for (int i = 0; i < M; i++) obj_vals[i] = -obj_vals[i];
+            evaluated = 1;
+        }
+    }
+    if (!evaluated) {
+        int st;
+        if (obj->is_lcb) {
+            st = gp_acquisition_lcb(model, cand, M, obj->kappa, obj_vals);
+        } else {
+            st = gp_acquisition_ei(model, cand, M, obj->f_best, obj_vals);
+            if (st == GP_STATUS_OK)
+                for (int i = 0; i < M; i++) obj_vals[i] = -obj_vals[i];
+        }
+        if (st != GP_STATUS_OK) {
+            free(X_cand); free(obj_vals);
+            return NAN;
+        }
     }
 
     /* ── Step 3: Top-K selection (lowest obj_vals) ──
@@ -512,7 +558,7 @@ static double optimize_acq(
         if (obj_vals[i] < obj_vals[scr_best]) scr_best = i;
     double best_obj = obj_vals[scr_best];
     for (int j = 0; j < D; j++)
-        x_best_out[j] = X_cand[scr_best + j * M];
+        x_best_out[j] = cand[scr_best + j * M];
 
     /* ── Step 4: Multi-start refinement ── */
     double *x_start = (double *)malloc((size_t)D * sizeof(double));
@@ -524,7 +570,7 @@ static double optimize_acq(
     for (int k = 0; k < K; k++) {
         int idx = top_idx[k];
         for (int j = 0; j < D; j++)
-            x_start[j] = X_cand[idx + j * M];
+            x_start[j] = cand[idx + j * M];
 
         double val;
         if (max_lbfgs_iter > 0) {
@@ -598,6 +644,194 @@ double gp_optimize_ei_sampler(
                                n_candidates, n_local_starts, max_lbfgs_iter,
                                x_best_out);
     return -best;
+}
+
+/* qsort comparator for ascending doubles (two-stage stage-1 selection). */
+static int cmp_double_asc(const void *a, const void *b)
+{
+    double da = *(const double *)a, db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+/**
+ * EXPERIMENTAL — two-stage EI maximization.
+ *
+ *   Stage 1: screen n_candidates quasi-random points by posterior MEAN only
+ *            (gp_predict with std_out = NULL — skips the O(N^2 M) triangular
+ *            solve), keep the n_stage2 lowest-mean candidates.
+ *   Stage 2: full EI over those n_stage2 candidates, then the usual
+ *            multi-start refinement (L-BFGS-B or coordinate perturbation)
+ *            from the top n_local_starts.
+ *
+ * Rationale: a large cheap stage-1
+ * buys basin *coverage*; EI only needs evaluating near the low-mean field.
+ * In single-step experiments this matched/beat a blind EI screen of half
+ * the size on quality at lower cost.
+ *
+ * Same conventions as gp_optimize_ei: deterministic candidate sets, returns
+ * the best EI found (positive), NAN on invalid arguments or allocation
+ * failure (x_best_out untouched). n_stage2 is clamped to [1, n_candidates].
+ * May change or be removed.
+ */
+double gp_optimize_ei_two_stage(
+    gp_model_t *model,
+    const double *lb, const double *ub,
+    double f_best,
+    int n_candidates, int n_stage2,
+    int n_local_starts, int max_lbfgs_iter,
+    int sampler,
+    double *x_best_out
+) {
+    const int D = model->D;
+    const int M = n_candidates;
+
+    if (M <= 0 || D <= 0 ||
+        (size_t)M > SIZE_MAX / sizeof(double) / (size_t)D)
+        return NAN;
+    int K2 = n_stage2;
+    if (K2 < 1) K2 = 1;
+    if (K2 > M) K2 = M;
+
+    double *X_cand = (double *)malloc((size_t)M * (size_t)D * sizeof(double));
+    double *mu     = (double *)malloc((size_t)M * sizeof(double));
+    double *mu_srt = (double *)malloc((size_t)M * sizeof(double));
+    double *X2     = (double *)malloc((size_t)K2 * (size_t)D * sizeof(double));
+    double *obj2   = (double *)malloc((size_t)K2 * sizeof(double));
+    int    *idx2   = (int *)malloc((size_t)K2 * sizeof(int));
+    if (!X_cand || !mu || !mu_srt || !X2 || !obj2 || !idx2) {
+        free(X_cand); free(mu); free(mu_srt); free(X2); free(obj2); free(idx2);
+        return NAN;
+    }
+
+    /* ── Stage 1a: candidates (same samplers as optimize_acq) ──
+     * EXPERIMENTAL: with the screen K* cache enabled, candidates and
+     * their cross-kernel come from the cache (see optimize_acq). */
+    const double *cand = X_cand;
+    const double *ck = NULL;
+    int cldk = 0;
+    int cached = 0;
+    if (model->screen_cache_enabled) {
+        const double *cc = NULL;
+        if (acq_cache_acquire(model, lb, ub, M, sampler,
+                              &cc, &ck, &cldk) == 0) {
+            cached = 1;
+            cand = cc;
+        }
+    }
+    if (!cached) {
+        acq_generate_candidates(X_cand, M, D, sampler);
+        for (int j = 0; j < D; j++) {
+            double range = ub[j] - lb[j];
+            for (int i = 0; i < M; i++)
+                X_cand[i + (size_t)j * M] =
+                    lb[j] + X_cand[i + (size_t)j * M] * range;
+        }
+    }
+
+    /* ── Stage 1b: mean-only screen + lowest-mean selection ── */
+    if (!cached ||
+        gp_predict_prebuilt(model, M, ck, cldk, mu, NULL) != 0)
+        gp_predict(model, cand, M, mu, NULL);
+
+    memcpy(mu_srt, mu, (size_t)M * sizeof(double));
+    qsort(mu_srt, (size_t)M, sizeof(double), cmp_double_asc);
+    {
+        double thresh = mu_srt[K2 - 1];
+        int n_sel = 0;
+        for (int i = 0; i < M && n_sel < K2; i++)
+            if (mu[i] <= thresh)
+                idx2[n_sel++] = i;
+        K2 = n_sel;   /* NaN means could shrink the selection; keep actual */
+    }
+    if (K2 < 1) {   /* pathological (all-NaN means) — no usable candidates */
+        free(X_cand); free(mu); free(mu_srt); free(X2); free(obj2); free(idx2);
+        return NAN;
+    }
+
+    /* ── Stage 2: full EI on the selected candidates ── */
+    for (int k = 0; k < K2; k++)
+        for (int j = 0; j < D; j++)
+            X2[k + (size_t)j * K2] = cand[idx2[k] + (size_t)j * M];
+    int evaluated2 = 0;
+    if (cached) {
+        /* Gather the selected K* columns (lda N) so stage 2 skips its
+         * kernel rebuild too; packed layout matches the uncached call. */
+        const int N = model->N;
+        double *ks2 = (double *)malloc((size_t)N * (size_t)K2
+                                       * sizeof(double));
+        if (ks2) {
+            for (int k = 0; k < K2; k++)
+                memcpy(ks2 + (size_t)k * N,
+                       ck + (size_t)idx2[k] * cldk,
+                       (size_t)N * sizeof(double));
+            if (gp_acquisition_ei_prebuilt(model, K2, ks2, N,
+                                           f_best, obj2) == 0)
+                evaluated2 = 1;
+            free(ks2);
+        }
+    }
+    if (!evaluated2 &&
+        gp_acquisition_ei(model, X2, K2, f_best, obj2) != GP_STATUS_OK) {
+        free(X_cand); free(mu); free(mu_srt); free(X2); free(obj2);
+        free(idx2);
+        return NAN;
+    }
+    for (int k = 0; k < K2; k++) obj2[k] = -obj2[k];   /* minimize -EI */
+
+    /* Best from stage 2 (screen result before refinement) */
+    int scr_best = 0;
+    for (int k = 1; k < K2; k++)
+        if (obj2[k] < obj2[scr_best]) scr_best = k;
+    double best_obj = obj2[scr_best];
+    for (int j = 0; j < D; j++)
+        x_best_out[j] = X2[scr_best + (size_t)j * K2];
+
+    /* ── Stage 3: multi-start refinement (same dispatch as optimize_acq) ── */
+    int K = n_local_starts;
+    if (K > K2) K = K2;
+    if (K < 0) K = 0;
+    double *x_start = (double *)malloc((size_t)D * sizeof(double));
+    int *picked = (K > 0)
+        ? (int *)malloc((size_t)K * sizeof(int)) : NULL;
+    if (x_start && (K == 0 || picked)) {
+        acq_obj_t obj = {0, f_best, 0.0};
+        /* top-K selection among the K2 stage-2 values (K is small) */
+        for (int k = 0; k < K; k++) {
+            double best_val = DBL_MAX;
+            int best_i = -1;
+            for (int i = 0; i < K2; i++) {
+                int skip = 0;
+                for (int kk = 0; kk < k; kk++)
+                    if (picked[kk] == i) { skip = 1; break; }
+                if (skip) continue;
+                if (obj2[i] < best_val) { best_val = obj2[i]; best_i = i; }
+            }
+            if (best_i < 0) break;
+            picked[k] = best_i;
+
+            for (int j = 0; j < D; j++)
+                x_start[j] = X2[best_i + (size_t)j * K2];
+
+            double val;
+            if (max_lbfgs_iter > 0) {
+                val = acqopt_lbfgsb_single(
+                    model, x_start, &obj, lb, ub, D, max_lbfgs_iter);
+            } else {
+                val = acqopt_perturb_single(
+                    model, x_start, &obj, lb, ub, D, 30);
+            }
+            if (val < best_obj) {
+                best_obj = val;
+                memcpy(x_best_out, x_start, (size_t)D * sizeof(double));
+            }
+        }
+    }
+    /* allocation failure: stage-2 argmax is already in x_best_out. */
+    free(x_start);
+    free(picked);
+
+    free(X_cand); free(mu); free(mu_srt); free(X2); free(obj2); free(idx2);
+    return -best_obj;   /* best EI value (positive = improvement expected) */
 }
 
 /**

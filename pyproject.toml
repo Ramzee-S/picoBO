@@ -1,6 +1,6 @@
 [build-system]
 requires = [
-    "scikit-build-core>=0.10",
+    "scikit-build-core>=0.11.6",
     # A known-good, DYNAMIC_ARCH OpenBLAS. CMake links this when no explicit
     # BLAS is pinned, so a source build is correct on any distro regardless of
     # the system OpenBLAS (some, e.g. Ubuntu 0.3.20, have a buggy Cholesky).
@@ -10,10 +10,10 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "picobo"
-version = "0.4.0.13"
+version = "0.4.1.1"
 description = "picoBO — a small, fast C/LAPACK engine for Bayesian optimization"
 readme = "README.md"
-license = {text = "MIT"}
+license = "AGPL-3.0-only"
 requires-python = ">=3.10"
 authors = [{name = "R. Sala"}]
 keywords = [
@@ -23,7 +23,6 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: C",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Mathematics",
@@ -53,13 +52,16 @@ minimum-version = "0.10"
 wheel.packages = ["python/picobo"]
 cmake.version = ">=3.16"
 build-dir = "build/{wheel_tag}"          # out-of-source; keeps the tree clean
-# Keep the source distribution to the public, code-only surface. The canonical
-# publish path builds from the allowlist-clean public repo, but this also stops
-# private dev material from leaking if an sdist is ever built in the dev tree.
+# Ship the third-party license texts in every wheel (.dist-info/licenses/):
+# L-BFGS-B, the Joe-Kuo polynomial table (in the notices) and the libraries
+# that auditwheel/delocate bundle into the binary wheels.
+wheel.license-files = [
+    "LICENSE", "THIRD_PARTY_NOTICES.md", "external/lbfgsb/License.txt",
+    "licenses/*.txt",
+]
+# Keep the source distribution to the code-only surface.
 sdist.exclude = [
-    "build", "_skbuild", "wheelhouse", ".pytest_cache", "bench",
-    "dev", "scripts", "_dev_readme.md", "CHANGELOG.md",
-    "CC*.md", "*_nopyPI.md",
+    "build", "_skbuild", "wheelhouse", ".pytest_cache",
 ]
 
 [tool.scikit-build.cmake.define]

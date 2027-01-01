@@ -409,7 +409,7 @@ class TestPicoBOExtras:
         assert result["best_y"] < 0.05, f"best_y={result['best_y']:.6f}"
 
     def test_v2_suggest_batch_is_diverse_on_wide_range(self, rng):
-        """Regression (Issue01): suggest_batch must return DISTINCT points on
+        """Regression: suggest_batch must return DISTINCT points on
         an objective with a large output range. Without target standardization
         EI collapses to ~0 and the batch degenerated to q identical points."""
         from picobo import OptimizerV2

@@ -1,13 +1,47 @@
 /**
- * sobol.c — Joe-Kuo Sobol quasi-random sequence generator.
+ * sobol.c — Sobol quasi-random sequence generator.
  *
  * Gray-code implementation: O(1) per point.
- * Joe-Kuo direction numbers for dimensions 2-21, scrambled Van der Corput fallback.
+ * Tabulated direction numbers for dimensions 2-21, scrambled Van der Corput fallback.
  * Supports up to PICOBO_MAX_DIM (128) dimensions.
  *
  * Based on:
  *   S. Joe and F.Y. Kuo, "Constructing Sobol sequences with better
  *   two-dimensional projections", SIAM J. Sci. Comput. 30, 2635-2654 (2008).
+ *
+ * The polynomials for dimensions 2-14 follow the table of Joe and Kuo
+ * (https://web.maths.unsw.edu.au/~fkuo/sobol/), whose licence is reproduced
+ * below. The initial direction numbers, and the polynomials for dimensions
+ * 15-21, are picoBO's own choice; the latter are not all primitive.
+ *
+ * Copyright (c) 2008, Frances Y. Kuo and Stephen Joe
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *
+ *     * Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *
+ *     * Neither the names of the copyright holders nor the names of the
+ *       University of New South Wales and the University of Waikato
+ *       and its contributors may be used to endorse or promote products derived
+ *       from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
 #include "picobo_internal.h"
@@ -15,22 +49,22 @@
 #include <stdlib.h>
 
 #define SOBOL_BITS 32
-#define SOBOL_MAX_DIM_JK 21  /* dimensions with Joe-Kuo direction numbers */
+#define SOBOL_MAX_DIM_JK 21  /* dimensions with tabulated direction numbers */
 
-/* ── Joe-Kuo initial direction numbers ─────────────────────────── */
+/* ── Initial direction numbers ──────────────────────────────────── */
 
-/* Each entry: { degree s, primitive polynomial coefficient a, m[1..s] }
+/* Each entry: { degree s, polynomial coefficient a, m[1..s] }
  * Polynomial over GF(2): x^s + a_{s-1}*x^{s-1} + ... + a_0
  * 'a' encodes the coefficients (excluding leading x^s and constant 1):
  *   bit k of 'a' is the coefficient of x^k.
  */
 typedef struct {
-    int s;          /* degree of primitive polynomial */
+    int s;          /* degree of the polynomial */
     unsigned a;     /* polynomial coefficients (excluding x^s and 1) */
     unsigned m[6];  /* initial direction numbers m[1..s] (odd integers) */
 } jk_entry_t;
 
-/* Direction numbers for dimensions 2-21 from Joe-Kuo tables */
+/* Direction numbers for dimensions 2-21 (polynomials of dims 2-14 as in Joe-Kuo) */
 static const jk_entry_t JK_INIT[] = {
     /* dim 2:  s=1, poly=x+1, a=0 */
     { 1, 0, { 1 } },
@@ -68,7 +102,7 @@ static const jk_entry_t JK_INIT[] = {
     { 6, 37, { 1, 1, 5, 7, 1, 1 } },
     /* dim 19: s=6, poly=x^6+x^5+x^4+x^2+x+1, a=41 */
     { 6, 41, { 1, 3, 5, 3, 1, 1 } },
-    /* dim 20: s=7, ... */
+    /* dim 20: s=5 */
     { 5, 8, { 1, 1, 3, 1, 1 } },
     /* dim 21 */
     { 5, 16, { 1, 3, 1, 3, 1 } },
@@ -104,7 +138,7 @@ static void sobol_init(sobol_state_t *s, int D) {
         s->V[0][i] = 1u << (SOBOL_BITS - 1 - i);
     }
 
-    /* Dimensions 1..D-1: use Joe-Kuo direction numbers */
+    /* Dimensions 1..D-1: use the tabulated direction numbers */
     for (int d = 1; d < D; d++) {
         if (d - 1 < (int)N_JK_ENTRIES) {
             const jk_entry_t *jk = &JK_INIT[d - 1];

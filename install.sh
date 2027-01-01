@@ -134,10 +134,20 @@ esac
 # ── Build-only: compile the C library in-tree for development via PYTHONPATH ──
 if [ "$1" = "--build-only" ]; then
     echo "=== Building C library (dev) ==="
+    # A failed configure/build must fail this script: an older .so left in
+    # python/picobo/ would otherwise be tested silently (pipefail keeps the
+    # cmake exit status through the output filters).
+    set -o pipefail
     mkdir -p "$BUILD_DIR"; cd "$BUILD_DIR"
     cmake "$SCRIPT_DIR" -DCMAKE_BUILD_TYPE=Release $BLAS_ARG $NATIVE_ARG 2>&1 \
-        | grep -E "^--|BLAS|LAPACK|Build type|L-BFGS"
-    cmake --build . -j"$(nproc)" 2>&1 | tail -5
+        | { grep -E "^--|BLAS|LAPACK|Build type|L-BFGS|Error|error" || true; } \
+        || fail "CMake configure failed (see output above)"
+    BUILD_LOG="$BUILD_DIR/last_build.log"
+    if ! cmake --build . -j"$(nproc)" > "$BUILD_LOG" 2>&1; then
+        tail -40 "$BUILD_LOG"
+        fail "libpicobo build failed (full log: $BUILD_LOG)"
+    fi
+    tail -5 "$BUILD_LOG"
     cd "$SCRIPT_DIR"
     if [ -f python/picobo/libpicobo.so ] || [ -f python/picobo/libpicobo.dylib ]; then
         ok "Built. Use it with:  export PYTHONPATH=\"$SCRIPT_DIR/python:\$PYTHONPATH\""
@@ -149,7 +159,10 @@ fi
 
 # ── Install: scikit-build-core compiles the C library during pip install ──
 echo "=== Building & installing picoBO ==="
-$PYTHON -m pip install "$SCRIPT_DIR" $PIP_BLAS $PIP_NATIVE 2>&1 | tail -4
+# pipefail: a failing pip install must not be masked by the `tail` filter.
+set -o pipefail
+$PYTHON -m pip install "$SCRIPT_DIR" $PIP_BLAS $PIP_NATIVE 2>&1 | tail -4 \
+    || fail "pip install failed"
 ok "picobo installed"
 
 # Verify import + numerics self-check (fails loudly on a broken BLAS)

@@ -84,10 +84,17 @@ _lib.gp_destroy.argtypes = [c_void_p]
 _lib.gp_set_normalize.restype = None
 _lib.gp_set_normalize.argtypes = [c_void_p, c_int]
 
+# EXPERIMENTAL: opt-in acquisition screen K* cache
+if hasattr(_lib, "gp_set_screen_cache"):
+    _lib.gp_set_screen_cache.restype = None
+    _lib.gp_set_screen_cache.argtypes = [c_void_p, c_int]
+    _lib.gp_get_screen_cache.restype = c_int
+    _lib.gp_get_screen_cache.argtypes = [c_void_p]
+
 _lib.gp_set_noise.restype = None
 _lib.gp_set_noise.argtypes = [c_void_p, c_double]
 
-_lib.gp_set_learn_noise.restype = None
+_lib.gp_set_learn_noise.restype = c_int
 _lib.gp_set_learn_noise.argtypes = [c_void_p, c_int]
 
 _lib.gp_get_noise_var.restype = c_double
@@ -175,13 +182,18 @@ _lib.gp_fit_warm_restarts.restype = c_double
 _lib.gp_fit_warm_restarts.argtypes = [c_void_p, c_double_p, c_int, c_int,
                                       c_double_p, c_int]
 
+_lib.gp_fit_warm_restarts_maxiter.restype = c_double
+_lib.gp_fit_warm_restarts_maxiter.argtypes = [c_void_p, c_double_p, c_int,
+                                              c_int, c_double_p, c_int, c_int,
+                                              c_double, c_double]
+
 _lib.gp_update.restype = c_double
 _lib.gp_update.argtypes = [c_void_p, c_double_p, c_double]
 
 _lib.gp_update_batch.restype = c_double
 _lib.gp_update_batch.argtypes = [c_void_p, c_double_p, c_double_p, c_int]
 
-_lib.gp_recompute.restype = None
+_lib.gp_recompute.restype = c_int
 _lib.gp_recompute.argtypes = [c_void_p]
 
 _lib.gp_seed_rng.restype = None
@@ -222,13 +234,33 @@ _lib.gp_predict_mean.restype = None
 _lib.gp_predict_mean.argtypes = [c_void_p, c_double_p, c_int, c_double_p]
 
 # ── Acquisition ───────────────────────────────────────────────────
-_lib.gp_acquisition_ei.restype = None
+_lib.gp_acquisition_ei.restype = c_int
 _lib.gp_acquisition_ei.argtypes = [c_void_p, c_double_p, c_int, c_double, c_double_p]
 
-_lib.gp_acquisition_lcb.restype = None
+# EXPERIMENTAL: batched EI value + gradient screen.
+if hasattr(_lib, "gp_acquisition_ei_grad"):
+    _lib.gp_acquisition_ei_grad.restype = c_int
+    _lib.gp_acquisition_ei_grad.argtypes = [c_void_p, c_double_p, c_int,
+                                            c_double, c_double_p, c_double_p]
+
+# EXPERIMENTAL: two-stage EI optimizer.
+if hasattr(_lib, "gp_optimize_ei_two_stage"):
+    _lib.gp_optimize_ei_two_stage.restype = c_double
+    _lib.gp_optimize_ei_two_stage.argtypes = [c_void_p, c_double_p, c_double_p,
+                                              c_double, c_int, c_int, c_int,
+                                              c_int, c_int, c_double_p]
+
+# EXPERIMENTAL: batched posterior + gradients.
+if hasattr(_lib, "gp_posterior_grad_batch"):
+    _lib.gp_posterior_grad_batch.restype = c_int
+    _lib.gp_posterior_grad_batch.argtypes = [c_void_p, c_double_p, c_int,
+                                             c_double_p, c_double_p,
+                                             c_double_p, c_double_p]
+
+_lib.gp_acquisition_lcb.restype = c_int
 _lib.gp_acquisition_lcb.argtypes = [c_void_p, c_double_p, c_int, c_double, c_double_p]
 
-_lib.gp_acquisition_pi.restype = None
+_lib.gp_acquisition_pi.restype = c_int
 _lib.gp_acquisition_pi.argtypes = [c_void_p, c_double_p, c_int, c_double, c_double_p]
 
 # ── Diagnostics ───────────────────────────────────────────────────

@@ -1,21 +1,22 @@
-# Contributing to picoBO
+# Feedback and bug reports
 
-Thanks for your interest in picoBO. It is early-stage research software (beta),
-so the most useful contributions right now are **bug reports**, **reproducible
-performance or numerical issues**, and **small, focused fixes**.
+picoBO is maintained by its original author. Bug reports, performance
+observations and feature requests are welcome through GitHub Issues.
+For security reports, follow [SECURITY.md](SECURITY.md).
 
-## Ground rules
+The project does not currently accept external patches or pull requests.
+Please describe the problem or proposed behavior in your own words.
+Keep implementation code and patches out of issue reports.
 
-- **Correctness and speed are the product.** picoBO exists to run full BO loops
-  fast at small evaluation budgets (roughly `N < 500`, `D ≲ 25`) while matching
-  reference GP numerics. A change that regresses either is unlikely to land.
-- **Keep defaults stable.** New behavior should be opt-in (a flag, default off or
-  backward-compatible). Tests, examples, and the accompanying manuscript depend
-  on current defaults.
-- **Preserve deterministic single-run reproducibility.** Any new randomized path
-  must be seedable.
+## Reporting bugs
 
-## Development setup
+Include the picoBO version and Git commit if available, your OS and CPU,
+how you installed the library, the linked BLAS, and the expected and
+observed behavior. For numerical issues, include a seed, input dimensions
+and the settings needed to reproduce the result. Remove sensitive data
+before posting.
+
+## Reproducing a problem locally
 
 picoBO is a C/LAPACK core with a ctypes Python layer. You need a C toolchain, a
 Fortran compiler (for the vendored L-BFGS-B), CMake ≥ 3.16, and Python ≥ 3.10.
@@ -32,30 +33,12 @@ A known-good OpenBLAS matters: some system OpenBLAS builds have a buggy Cholesky
 is bad. The build prefers the `scipy-openblas32` package automatically; see the
 README's BLAS notes if the self-check fires.
 
-## Before opening a pull request
+## API stability
 
-1. **Keep the suites green:** `pytest tests/` and `tests/test_validate_sklearn.py`
-   must pass on a good BLAS.
-2. **Add a test** for any bug fix or new behavior. Input-validation and numerical
-   changes especially need a regression test.
-3. **Match the surrounding code.** Follow the existing C and Python style, naming,
-   and comment density; the C compiles cleanly under `-Wall -Wextra -Wpedantic`.
-4. **Don't regress speed.** If a change touches a hot path, sanity-check timing;
-   `tests/test_perf_regression.py` guards the coarse floor.
-5. **Bump versions with the helper**, never by hand:
-   `python scripts/set_version.py X.Y.Z` (keeps `pyproject.toml`, `__init__.py`,
-   the C header, and `CITATION.cff` in lock-step) and add a `CHANGELOG.md` entry.
+See [API_STABILITY.md](API_STABILITY.md) for the supported interfaces and
+experimental features.
 
-## Reporting bugs
+## License
 
-Please include: picoBO version (`picobo.__version__`), OS and CPU, how the C
-library was obtained (wheel vs source build) and the linked BLAS, a minimal
-runnable reproducer, and the observed vs expected behavior. Numerical reports are
-most actionable with a small deterministic script and a seed.
-
-## Scope of the public API
-
-Not every symbol is a stable, supported interface. See
-[`API_STABILITY.md`](API_STABILITY.md) for which interfaces are supported,
-which are experimental, and how changes are handled. Security-relevant reports
-should follow [`SECURITY.md`](SECURITY.md).
+picoBO is licensed under the [GNU Affero General Public License, version 3
+only](LICENSE) (`AGPL-3.0-only`).

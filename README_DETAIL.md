@@ -3,8 +3,7 @@
 This is the **complete reference** for picoBO. The [README](README.md) is kept
 short and human-scannable; the full detail — every batch strategy, the raw-GP
 API, the cross-validation options, and the complete configuration reference —
-lives here. It is written to be exhaustive, which also makes it a good source for
-LLM agents driving the package programmatically.
+lives here. It aims to be complete.
 
 See also: [`BLAS.md`](BLAS.md) (the OpenBLAS caveat and choosing a different
 BLAS), [`API_STABILITY.md`](API_STABILITY.md) (which interfaces are supported vs
@@ -118,7 +117,7 @@ kf = gp.diagnostics_kfold(k=5)        # exact k-fold CV, also refit-free
 
 **`fit_adaptive` vs `fit`.** `fit_adaptive(X, y)` uses a full multi-restart
 hyperparameter search at small N and automatically drops to fewer restarts as N
-grows (1 restart at N≈170, 0 at N≥300) — the likelihood landscape is
+grows (1 restart from N = 150, none from N = 300) — the likelihood landscape is
 well-behaved with more data, so quality is preserved while large-N fits stay
 cheap. Prefer it unless you want to pin the restart count yourself with
 `gp.fit(X, y, n_restarts=3)`.
@@ -221,34 +220,50 @@ hyperparameter optimum.
 
 ## Configuration reference
 
-`Optimizer` (recommended) defaults:
+`Optimizer` (recommended) defaults. The default gear is `preset="quality"`;
+for the options a gear sets, the table shows *quality value · stock value*
+(the stock value applies with `preset=None`, or when the gear leaves the
+option alone). A value you pass explicitly always wins.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `kernel` | `"matern52"` | `'rbf'`, `'matern32'`, `'matern52'` |
+| `kernel` | `"matern32"` · `"matern52"` | `'rbf'`, `'matern32'`, `'matern52'` |
 | `noise` | `1e-4` | Initial observation-noise variance |
-| `refit_strategy` | `"periodic"` | `'full'`, `'warm'`, `'periodic'`, `'none'`, `'adaptive'` (periodic + early refits on LOO-diagnostic degradation — FAST at loop sizes) |
-| `refit_interval` | `5` | Refit every K-th update (for `'periodic'`; fallback ceiling for `'adaptive'`). `"auto"`: geometric-in-N schedule — interval `= max(5, min(50, N//8))`, i.e. identical to the default at small N, then refit only every ~12% growth of the training set (FAST at larger N, benchmark-validated quality) |
-| `n_restarts` | `3` | L-BFGS restarts for hyperparameter optimization |
+| `ard_mode` | `"full"` | `'full'` (one lengthscale per dimension), `'isotropic'`, `'grouped'` |
+| `refit_strategy` | `"amortized"` · `"periodic"` | `'full'`, `'warm'`, `'periodic'`, `'none'`, `'adaptive'` (periodic + early refits on LOO-diagnostic degradation — FAST at loop sizes), `'amortized'` (spread the refit across suggests for a flat per-step latency — FAST; used by all gears) |
+| `refit_interval` | `5` | Refit every K-th update (for `'periodic'`; fallback ceiling for `'adaptive'`; the target-transform refresh cadence for `'amortized'`). `"auto"`: geometric-in-N schedule — interval `= max(5, min(50, N//8))`, i.e. identical to the default at small N, then refit only every ~12% growth of the training set (FAST at larger N, benchmark-validated quality) |
+| `amortized_max_iter` | `15` | For `refit_strategy='amortized'`: L-BFGS iteration cap per bounded warm refit — the speed/quality dial (smaller = cheaper but less-converged θ; use ≥15 for iteration-hungry objectives) |
+| `amortized_interval` | `1` | For `refit_strategy='amortized'`: run a bounded warm refit every this many tells (`1` = every tell = quality-first). `"auto"` = geometric-in-N cadence trading toward lower total time. Between bounded refits the Yeo-Johnson λ is held fixed (its grid search refreshes only at the `refit_interval` cadence) while the standardization mean/std are re-estimated each refit, so an improving optimum can't bias the surrogate |
+| `n_restarts` | `2` · `3` | L-BFGS restarts for hyperparameter optimization |
 | `n_sobol_candidates` | `2048` | Screening candidates for the C-level acquisition optimizer. `"auto"`: D-scaled `min(2048, max(256, 64·D))` — 1.5–2× faster suggests at D ≤ 10, benchmark-validated quality |
+| `n_local_starts` | `5` | Best screened candidates refined locally (`3` in "balanced"/"fast") |
+| `max_local_iters` | `20` | Iteration cap per local refinement (`10` in "balanced"/"fast") |
 | `candidate_sampler` | `"sobol"` | Screening sequence: `'sobol'`, `'halton'`, `'uniform'`, `'lhs'`. Sobol validated best; alternatives provided for experimentation |
-| `preset` | `None` | `"fast"` = the benchmark-validated fast configuration (`refit_interval="auto"` + `n_sobol_candidates="auto"`). Explicit non-default values win over the preset. Also accepted by `minimize()` |
+| `preset` | `"quality"` | Gear: `"quality"`, `"balanced"`, `"fast"`, or `None` for the stock configuration (see *Gears* below). Explicitly passed options always win over the gear. Also accepted by `minimize()` |
 | `optimize_noise` | `True` | Jointly learn noise variance via L-BFGS |
 | `power_transform` | `True` | Yeo-Johnson power transform on targets |
 | `y_standardize` | `True` | Zero-mean, unit-variance target standardization |
-| `acq_strategy` | `"ei_ts"` | `'ei'`, `'lcb'`, `'ei_lcb'`, `'ei_lcb_adaptive'`, `'ts'`, `'ei_ts'`, `'portfolio'` |
+| `acq_strategy` | `"ei_lcb"` · `"ei_ts"` | `'ei'`, `'lcb'`, `'ei_lcb'`, `'ei_lcb_adaptive'`, `'ts'`, `'ei_ts'`, `'portfolio'` |
+| `acq_lcb_freq` | `2` · `3` | For `'ei_lcb'`: LCB every this many steps |
+| `trust_region` | `True` · `False` | TuRBO-style local search: restrict each `suggest` to an adaptive anisotropic box around the incumbent (per-dim side scaled by the ARD lengthscales), grown/shrunk on tell success/failure. Recovers exploitation on rugged / higher-D objectives where a global screen wanders; composes with any acquisition and adds no per-step overhead. On in all gears; best paired with `refit_strategy="amortized"`. Tuned via `tr_length_init` (0.8) / `tr_length_min` / `tr_length_max`, `tr_success_tol` (3), `tr_failure_tol` (None → `max(4, D)`) |
+| `screen_cache` | `False` | Reuse acquisition-screen work between steps (same results, faster). `True` in "balanced"/"fast", but it has no effect while the trust region is active, so it only helps with `trust_region=False` |
 | `fit_objective` | `"lml"` | `'lml'` (default, FAST) or `'loo'` (LOO pseudo-likelihood; robust under kernel misspecification — **SLOW with full ARD**, near-LML cost only with isotropic/grouped ARD) |
 | `select_by` | `"nlml"` | `'nlml'` (default) or `'loo'` (pick the multi-restart winner by LOO NLPD — FAST, BO-loop safe) |
 | `warm_restarts` | `1` | Restarts for warm refits; `> 1` adds random escape restarts (FAST, ~×n on warm refits only) |
-| `theta_prior` | `"none"` | `'none'` or `'dsp'` (dimension-scaled lengthscale prior → MAP fitting; composes with either `fit_objective` — FAST) |
+| `theta_prior` | `"dsp"` · `"none"` | `'none'` or `'dsp'` (dimension-scaled lengthscale prior → MAP fitting; composes with either `fit_objective` — FAST) |
 | `dsp_sigma` | `1.0` | Prior std (log-space) for `theta_prior='dsp'`; smaller = stronger regularization |
 | `adaptive_nlpd_delta` | `0.2` | For `refit_strategy='adaptive'`: early refit when `loo_nlpd` worsens by more than this since the last refit |
 | `adaptive_cov_delta` | `0.15` | For `refit_strategy='adaptive'`: early refit when `loo_coverage95` drops by more than this since the last refit |
 | `seed` | `None` | Seed salt for stochastic sampling (TS acquisition, batch strategies) |
 
-**Refit strategies** trade speed for accuracy. `"periodic"` (the default) does an
+Further opt-in options (`theta_ensemble`, `input_warping`,
+`local_penalization`, `copula_transform`, `adaptive_y`,
+`adaptive_candidates`, `two_stage_screen`) are described in
+`help(picobo.Optimizer)`.
+
+**Refit strategies** trade speed for accuracy (the gears use `"amortized"`). `"periodic"` (the stock default) does an
 O(N²) rank-1 update each step and a warm hyperparameter refit every K-th
-update — the best speed/quality balance for small budgets. `"none"` is fastest
+update — a speed/quality compromise for small budgets. `"none"` is fastest
 (rank-1 only); `"full"` is most accurate (full multi-restart refit every step).
 `"adaptive"` is `"periodic"` plus *early* warm refits whenever the LOO
 diagnostics degrade past thresholds (`adaptive_nlpd_delta`,
@@ -258,7 +273,19 @@ monitoring costs one O(N³) diagnostic per step (sub-ms at N≈100, ~10 ms at
 N≈500), so it is FAST at loop sizes. `tell_batch` advances the counter by the batch size and refits at
 most once per batch.
 
-**Speed knobs** (opt-in, defaults unchanged): profiling shows the
+`"amortized"` spreads the hyperparameter refit across suggests: instead of the
+`"periodic"` pattern of cheap rank-1 updates plus one full multi-iteration
+refit every `refit_interval` tells (a latency spike), it runs a *bounded*,
+loose-tolerance warm refit (`amortized_max_iter` L-BFGS iterations) every
+`amortized_interval` tells, flattening that spike. The Yeo-Johnson λ — whose grid search is the costly part — refreshes
+only at the `refit_interval` cadence, while the target mean/std are
+re-estimated at every bounded refit (free, and it keeps an improving optimum
+from biasing the zero-mean surrogate). Aimed at cheap objectives where
+BO-loop overhead dominates the wall clock: the default `amortized_interval=1`
+is the quality-first profile, `amortized_interval="auto"` trades toward lower
+total time. Benchmark for your regime before relying on it.
+
+**Speed knobs** (opt-in on the stock configuration): profiling shows the
 per-iteration budget splits roughly half/half between the hyperparameter
 refit and the acquisition suggest — and within suggest, the candidate screen
 dominates. `n_sobol_candidates="auto"` shrinks the screen with D
@@ -266,5 +293,32 @@ dominates. `n_sobol_candidates="auto"` shrinks the screen with D
 cadence as N grows (pays off for longer runs, N ≳ 100). Both were validated
 on a 5-function × 4-dimension benchmark (50 seeds): no measurable quality
 loss (1.4–1.8× overall at 40–100-eval budgets; 2.6–4.3× at 300-eval budgets,
-where the two compose). Shorthand for the pair:
-`Optimizer(d, preset="fast")` or `minimize(f, d, budget, preset="fast")`.
+where the two compose). The "balanced" and "fast" gears use them. On the
+stock configuration pass them explicitly:
+`Optimizer(d, preset=None, refit_interval="auto", n_sobol_candidates="auto")`.
+
+### Gears (`preset=`)
+
+Named configurations of the options above (pure aliases — no extra
+algorithm). `"quality"` is the default; `preset=None` selects the stock
+configuration (Matérn 5/2, periodic refits, EI/Thompson alternation, global
+screen). Options you pass explicitly always win over the gear, e.g.
+`Optimizer(d, trust_region=False)` is the quality gear without the trust
+region. All three share a Matérn-3/2 GP (2 restarts), amortized bounded
+refits (`refit_strategy="amortized"`), a trust region and EI/LCB alternation
+with LCB every second step (`acq_strategy="ei_lcb"`, `acq_lcb_freq=2`).
+
+| gear | adds | use when |
+|---|---|---|
+| `"quality"` | dimension-scaled lengthscale prior (`theta_prior="dsp"`) | quality per evaluation matters most |
+| `"balanced"` | `refit_interval="auto"`, `n_sobol_candidates="auto"`, `screen_cache=True`, `n_local_starts=3`, `max_local_iters=10` | about 2× less overhead, near-equal quality |
+| `"fast"` | `"balanced"` + `amortized_interval="auto"` | lowest overhead per step of the three gears |
+
+The `screen_cache=True` that "balanced" and "fast" set has no effect while
+the trust region is active (the moving box changes the candidate set every
+step); their lower overhead comes from the other options. It only helps when
+`trust_region=False` is passed explicitly.
+
+`Optimizer(d, preset="balanced")`, `minimize(f, d, budget, preset="quality")`.
+Previously, `preset="fast"` meant only `refit_interval="auto"` +
+`n_sobol_candidates="auto"`.

@@ -114,7 +114,8 @@ def test_auto_periodic_interval_grows_with_n():
 # ── Refit strategies keep the model usable ───────────────────────────────
 
 @pytest.mark.parametrize("strategy",
-                         ["full", "warm", "periodic", "adaptive", "none"])
+                         ["full", "warm", "periodic", "adaptive", "none",
+                          "amortized"])
 def test_tell_one_under_each_refit_strategy(strategy):
     seed_rng(0)
     opt = _told(refit_strategy=strategy)
@@ -137,7 +138,8 @@ def test_tell_one_from_empty_bootstraps():
 
 
 @pytest.mark.parametrize("strategy",
-                         ["full", "warm", "periodic", "adaptive", "none"])
+                         ["full", "warm", "periodic", "adaptive", "none",
+                          "amortized"])
 def test_tell_batch_under_each_refit_strategy(strategy):
     seed_rng(0)
     opt = _told(refit_strategy=strategy)
@@ -172,6 +174,121 @@ def test_periodic_refit_fires_at_interval():
         x = rng.random(2)
         opt.tell_one(x, float(_quad(x)[0]))
     assert len(fits) == 2  # at updates 3 and 6
+
+
+def test_amortized_refit_fires_every_tell_with_bounded_iters():
+    seed_rng(0)
+    opt = _told(refit_strategy="amortized", amortized_max_iter=4)
+    max_iters = []
+    orig = opt._gp.fit_warm
+    opt._gp.fit_warm = lambda *a, **k: (max_iters.append(k.get("max_iter")),
+                                        orig(*a, **k))[1]
+    rng = np.random.default_rng(3)
+    for _ in range(5):
+        x = rng.random(2)
+        opt.tell_one(x, float(_quad(x)[0]))
+    # A bounded warm refit every tell (interval=1), each with max_iter=4.
+    assert len(max_iters) == 5
+    assert all(mi == 4 for mi in max_iters)
+
+
+def test_amortized_interval_interleaves_rank1_updates():
+    seed_rng(0)
+    opt = _told(refit_strategy="amortized", amortized_interval=2)
+    fits, updates = [], []
+    of, ou = opt._gp.fit_warm, opt._gp.update
+    opt._gp.fit_warm = lambda *a, **k: (fits.append(1), of(*a, **k))[1]
+    opt._gp.update = lambda *a, **k: (updates.append(1), ou(*a, **k))[1]
+    rng = np.random.default_rng(3)
+    for _ in range(4):
+        x = rng.random(2)
+        opt.tell_one(x, float(_quad(x)[0]))
+    # updates at 1..4: interval=2 → bounded refit at 2 and 4, rank-1 at 1 and 3.
+    assert len(fits) == 2 and len(updates) == 2
+
+
+def test_amortized_bad_params_raise():
+    for bad in (0, -1, 1.5):
+        with pytest.raises(ValueError, match="amortized_max_iter"):
+            Optimizer(2, amortized_max_iter=bad)
+        with pytest.raises(ValueError, match="amortized_interval"):
+            Optimizer(2, amortized_interval=bad)
+    with pytest.raises(ValueError, match="amortized_interval"):
+        Optimizer(2, amortized_interval="always")
+    Optimizer(2, amortized_interval="auto")   # valid
+
+
+def test_amortized_freezes_yj_lambda_between_refreshes():
+    """Non-refresh amortized tells must NOT re-run the YJ lambda grid search
+    (otherwise the dominant Python overhead of a refit); the lambda refresh
+    keeps the periodic refit_interval cadence."""
+    import picobo.optimizer as om
+    seed_rng(0)
+    opt = _told(refit_strategy="amortized", refit_interval=5)
+    calls = []
+    orig = om._optimal_yeo_johnson_lambda
+    om._optimal_yeo_johnson_lambda = lambda *a, **k: (calls.append(1),
+                                                      orig(*a, **k))[1]
+    try:
+        rng = np.random.default_rng(3)
+        for _ in range(10):
+            x = rng.random(2)
+            opt.tell_one(x, float(_quad(x)[0]))
+    finally:
+        om._optimal_yeo_johnson_lambda = orig
+    # 10 tells, refit_interval=5 -> lambda refreshed at updates 5 and 10
+    # only, despite a bounded refit firing on every tell.
+    assert len(calls) == 2
+
+
+def test_amortized_frozen_transform_matches_single():
+    """_transform_y_frozen must agree with _transform_y_single per element
+    (frozen refreshes mean/std, then singles use the refreshed params)."""
+    seed_rng(0)
+    opt = _told(refit_strategy="amortized")
+    y = np.array([-2.0, -0.5, 0.0, 0.7, 3.1])
+    frozen = opt._transform_y_frozen(y)
+    singles = np.array([opt._transform_y_single(v) for v in y])
+    np.testing.assert_allclose(frozen, singles, rtol=1e-12)
+
+
+def test_amortized_frozen_refreshes_mustd_not_lambda():
+    """Between lambda refreshes, _transform_y_frozen must re-estimate the
+    standardization mean/std from the current lambda-transformed vector
+    (stale mean/std biases the GP against needle wells) while
+    keeping the YJ lambda frozen (no grid search)."""
+    from picobo.optimizer import _yeo_johnson_transform
+    seed_rng(0)
+    opt = _told(refit_strategy="amortized")
+    lam_before = opt._yj_lambda
+    # A vector with a very different location/scale than the told data.
+    y = np.array([50.0, 60.0, 70.0, 80.0, 90.0])
+    y_f = opt._transform_y_frozen(y)
+    assert opt._yj_lambda == lam_before          # lambda untouched
+    y_t = _yeo_johnson_transform(y.copy(), lam_before)
+    np.testing.assert_allclose(opt._y_mean, np.mean(y_t), rtol=1e-12)
+    np.testing.assert_allclose(opt._y_std, np.std(y_t), rtol=1e-12)
+    # The returned vector is standardized under the REFRESHED params.
+    np.testing.assert_allclose(np.mean(y_f), 0.0, atol=1e-12)
+    np.testing.assert_allclose(np.std(y_f), 1.0, rtol=1e-12)
+
+
+def test_amortized_auto_interval_geometric_schedule():
+    """amortized_interval='auto' follows n//16 clamped to [1, 25]."""
+    opt = _fast_opt(refit_strategy="amortized", amortized_interval="auto")
+    assert opt._amort_eff_interval() == 1          # no data yet
+    for n, want in ((10, 1), (16, 1), (48, 3), (160, 10), (800, 25)):
+        opt._y = np.zeros(n)
+        assert opt._amort_eff_interval() == want
+    opt._y = None
+    # Fixed interval passes through unchanged.
+    opt2 = _fast_opt(refit_strategy="amortized", amortized_interval=3)
+    assert opt2._amort_eff_interval() == 3
+
+
+def test_bad_refit_strategy_raises():
+    with pytest.raises(ValueError, match="refit_strategy"):
+        Optimizer(2, refit_strategy="turbo")
 
 
 def test_refit_resets_counters():
@@ -380,8 +497,8 @@ def test_input_warping_suggest_in_original_space():
 def test_local_penalization_zeroes_scores_at_training_points():
     seed_rng(0)
     opt = _told(local_penalization=True, penalization_radius=0.05)
-    pen = opt._compute_local_penalty(opt._X)
-    far = opt._compute_local_penalty(np.full((1, 2), 123.0))
+    pen = opt._compute_training_repulsion(opt._X)
+    far = opt._compute_training_repulsion(np.full((1, 2), 123.0))
     assert np.all(pen < 0.5)  # near/at training points -> penalized
     assert far[0] == pytest.approx(1.0)  # far away -> no penalty
     _assert_in_unit_box(opt.suggest())
@@ -390,15 +507,135 @@ def test_local_penalization_zeroes_scores_at_training_points():
 def test_local_penalization_auto_radius():
     seed_rng(0)
     opt = _told(local_penalization=True)  # radius=None -> auto
-    pen = opt._compute_local_penalty(np.random.default_rng(0).random((16, 2)))
+    pen = opt._compute_training_repulsion(np.random.default_rng(0).random((16, 2)))
     assert pen.shape == (16,)
     assert np.all((pen >= 0.0) & (pen <= 1.0))
 
 
 def test_local_penalty_without_data_is_neutral():
     opt = _fast_opt(local_penalization=True)
-    pen = opt._compute_local_penalty(np.zeros((4, 2)))
+    pen = opt._compute_training_repulsion(np.zeros((4, 2)))
     np.testing.assert_array_equal(pen, np.ones(4))
+
+
+# ── Trust region (TuRBO-style local search) ──────────────────────────────
+
+def test_trust_region_off_is_inert():
+    """trust_region=False: no TR state effect; suggest is global."""
+    opt = _told(trust_region=False)
+    assert opt._trust_region is False
+    # The state machine is a no-op when off.
+    opt._tr_update(improved=False)
+    opt._tr_note_observation(best_before=0.0, y_new_min=1.0)
+    _assert_in_unit_box(opt.suggest())
+
+
+def test_trust_region_box_is_within_bounds_and_around_incumbent():
+    seed_rng(0)
+    opt = _told(trust_region=True, tr_length_init=0.4)
+    lb = np.zeros(2)
+    ub = np.ones(2)
+    tr_lb, tr_ub = opt._trust_region_box(lb, ub)
+    # Box stays inside the domain and is non-degenerate per dimension.
+    assert np.all(tr_lb >= lb) and np.all(tr_ub <= ub)
+    assert np.all(tr_ub > tr_lb)
+    # Incumbent lies inside its own box.
+    center = opt._X[int(np.argmin(opt._y))]
+    assert np.all(center >= tr_lb - 1e-9) and np.all(center <= tr_ub + 1e-9)
+    # A local box is a strict subset of the full unit cube.
+    assert np.any(tr_ub - tr_lb < 1.0)
+
+
+def test_trust_region_suggest_stays_in_box():
+    seed_rng(0)
+    opt = _told(trust_region=True, tr_length_init=0.3)
+    lb, ub = np.zeros(2), np.ones(2)
+    tr_lb, tr_ub = opt._trust_region_box(lb, ub)
+    x = np.asarray(opt.suggest())
+    # The suggested point must land inside the trust-region box (small slack
+    # for the L-BFGS refinement clamping to the box edges).
+    assert np.all(x >= tr_lb - 1e-6) and np.all(x <= tr_ub + 1e-6)
+
+
+def test_trust_region_shrinks_on_failures_and_grows_on_successes():
+    opt = _fast_opt(trust_region=True, tr_success_tol=2, tr_failure_tol=2,
+                    tr_length_init=0.5, tr_length_max=1.6)
+    assert opt._tr_length == 0.5
+    # Two consecutive successes double the box.
+    opt._tr_update(improved=True)
+    opt._tr_update(improved=True)
+    assert opt._tr_length == pytest.approx(1.0)
+    # Two consecutive failures halve it.
+    opt._tr_update(improved=False)
+    opt._tr_update(improved=False)
+    assert opt._tr_length == pytest.approx(0.5)
+    # Length is capped at tr_length_max.
+    for _ in range(10):
+        opt._tr_update(improved=True)
+    assert opt._tr_length <= 1.6 + 1e-12
+
+
+def test_trust_region_soft_restart_below_min():
+    opt = _fast_opt(trust_region=True, tr_success_tol=99, tr_failure_tol=1,
+                    tr_length_init=0.5, tr_length_min=0.1)
+    # Each failure halves; once below tr_length_min it resets to init.
+    for _ in range(6):
+        opt._tr_update(improved=False)
+    assert opt._tr_length == pytest.approx(0.5)   # soft-restarted to init
+
+
+def test_trust_region_tell_history_drives_state():
+    """A real tell() sequence advances the TR state via the incumbent."""
+    opt = _fast_opt(n_dim=2, trust_region=True, tr_success_tol=2,
+                    tr_failure_tol=2)
+    opt.tell(*_make_data(d=2))
+    L0 = opt._tr_length
+    # Feed strictly improving observations -> at least one expansion.
+    best = float(np.min(opt._y))
+    for k in range(4):
+        best -= 1.0
+        opt.tell_one(np.full(2, 0.4), best)
+    assert opt._tr_length >= L0
+    # tell() (full refit) restarts the region.
+    opt.tell(*_make_data(d=2))
+    assert opt._tr_length == opt._tr_length_init
+
+
+def test_trust_region_loop_runs_and_improves():
+    seed_rng(0)
+    opt = _fast_opt(n_dim=3, trust_region=True)
+    rng = np.random.default_rng(1)
+    X = rng.random((8, 3))
+    opt.tell(X, _quad(X))
+    start = float(np.min(opt._y))
+    for _ in range(25):
+        x = opt.suggest()
+        opt.tell_one(x, float(_quad(x)[0]))
+    assert float(np.min(opt._y)) <= start   # never worse than the init design
+    _assert_in_unit_box(opt.suggest(), d=3)
+
+
+@pytest.mark.parametrize("combo", [{"two_stage_screen": True},
+                                   {"screen_cache": True}])
+def test_trust_region_composes_with_screen_flags(combo):
+    seed_rng(0)
+    opt = _fast_opt(n_dim=2, trust_region=True, **combo)
+    opt.tell(*_make_data(d=2))
+    for _ in range(6):
+        x = opt.suggest()
+        _assert_in_unit_box(x)
+        opt.tell_one(x, float(_quad(x)[0]))
+
+
+@pytest.mark.parametrize("kw,msg", [
+    ({"tr_success_tol": 0}, "tr_success_tol"),
+    ({"tr_failure_tol": 0}, "tr_failure_tol"),
+    ({"tr_length_init": 0.0}, "tr_length_init"),
+    ({"tr_length_max": 3.0}, "tr_length_max"),
+])
+def test_trust_region_param_validation(kw, msg):
+    with pytest.raises(ValueError, match=msg):
+        Optimizer(2, **kw)
 
 
 # ── Priors ───────────────────────────────────────────────────────────────

@@ -201,6 +201,173 @@ class TestPseudoLikelihood:
         np.testing.assert_array_equal(thetas[0], thetas[1])
 
 
+# ─── Independent reference for the LOO pseudo-likelihood ──────────────
+# test_value_matches_loo_nlpd compares neg_lpl against gp_loo_diagnostics,
+# but both use the same closed-form A_ii identity, so a shared mistake would
+# pass. These tests instead compare against literal leave-one-out
+# conditioning (N separate (N-1)x(N-1) solves) with a NumPy kernel that is
+# first anchored to the engine's own predictions.
+
+_GROUPS = [[0, 1], [2]]
+_KERNELS = ["rbf", "matern32", "matern52"]
+_ARD_MODES = ["isotropic", "grouped", "full"]
+
+
+def _ref_kernel(X1, X2, theta, kernel, ard_mode, learn_noise):
+    """NumPy kernel matching picoBO's theta layout (log ls..., log sv[, log sn])."""
+    D = X1.shape[1]
+    sv = np.exp(theta[len(theta) - 1 - int(learn_noise)])
+    if ard_mode == "isotropic":
+        ls = np.full(D, np.exp(theta[0]))
+    elif ard_mode == "full":
+        ls = np.exp(theta[:D])
+    else:
+        ls = np.empty(D)
+        for g, dims in enumerate(_GROUPS):
+            ls[dims] = np.exp(theta[g])
+    diff = (X1[:, None, :] - X2[None, :, :]) / ls
+    r2 = np.sum(diff * diff, axis=-1)
+    r = np.sqrt(r2)
+    if kernel == "rbf":
+        return sv * np.exp(-0.5 * r2)
+    if kernel == "matern32":
+        return sv * (1.0 + np.sqrt(3.0) * r) * np.exp(-np.sqrt(3.0) * r)
+    return sv * (1.0 + np.sqrt(5.0) * r + (5.0 / 3.0) * r2) * np.exp(-np.sqrt(5.0) * r)
+
+
+def _make_gp(kernel, ard_mode, learn_noise=False, noise=1e-4):
+    gp = GP(n_dim=3, kernel=kernel,
+            ard_mode="full" if ard_mode == "grouped" else ard_mode,
+            noise=noise, learn_noise=learn_noise)
+    gp.set_normalize(False)   # reference kernel works on raw X
+    if ard_mode == "grouped":
+        gp.set_ard_mode("grouped", groups=_GROUPS)
+    return gp
+
+
+def _bruteforce_neg_lpl(X, y, theta, kernel, ard_mode, learn_noise, noise_diag):
+    """sum_i -log N(y_i | mu_{-i}, var_{-i}) by explicit leave-one-out.
+
+    Fixed-mean GP: y is centered once by the full-data mean, matching the
+    engine (the closed-form identity does not re-center per fold).
+    """
+    N = len(y)
+    K = _ref_kernel(X, X, theta, kernel, ard_mode, learn_noise)
+    yc = y - y.mean()
+    total = 0.0
+    for i in range(N):
+        m = np.arange(N) != i
+        Kmm = K[np.ix_(m, m)] + np.diag(noise_diag[m])
+        k = K[m, i]
+        mu = k @ np.linalg.solve(Kmm, yc[m])
+        var = K[i, i] - k @ np.linalg.solve(Kmm, k) + noise_diag[i]
+        total += 0.5 * np.log(2.0 * np.pi * var) + 0.5 * (yc[i] - mu) ** 2 / var
+    return total
+
+
+def _fd_grad(fn, theta, h=1e-5):
+    fd = np.empty_like(theta)
+    for j in range(len(theta)):
+        tp, tm = theta.copy(), theta.copy()
+        tp[j] += h
+        tm[j] -= h
+        fd[j] = (fn(tp) - fn(tm)) / (2.0 * h)
+    return fd
+
+
+class TestPseudoLikelihoodReference:
+
+    @pytest.mark.parametrize("kernel", _KERNELS)
+    @pytest.mark.parametrize("ard_mode", _ARD_MODES)
+    def test_reference_kernel_matches_engine(self, data_small, kernel, ard_mode):
+        """Anchor: the NumPy kernel reproduces the engine's posterior exactly."""
+        X, y = data_small
+        gp = _make_gp(kernel, ard_mode)
+        seed_rng(123)
+        gp.fit(X, y, n_restarts=1)
+        theta = gp.get_theta()
+
+        Ky = _ref_kernel(X, X, theta, kernel, ard_mode, False) \
+            + gp.noise_var * np.eye(len(y))
+        Xt = np.random.default_rng(1).random((6, 3))
+        ks = _ref_kernel(Xt, X, theta, kernel, ard_mode, False)
+        mu_ref = ks @ np.linalg.solve(Ky, y - y.mean()) + y.mean()
+        var_ref = np.exp(theta[-1]) - np.sum(ks * np.linalg.solve(Ky, ks.T).T, axis=1)
+
+        mu, sd = gp.predict(Xt)
+        np.testing.assert_allclose(mu, mu_ref, rtol=1e-9, atol=1e-10)
+        np.testing.assert_allclose(sd, np.sqrt(var_ref), rtol=1e-8, atol=1e-10)
+
+    @pytest.mark.parametrize("kernel", _KERNELS)
+    @pytest.mark.parametrize("ard_mode", _ARD_MODES)
+    @pytest.mark.parametrize("noise_kind", ["scalar", "learned", "fixed_vector"])
+    def test_value_matches_bruteforce_loo(self, data_small, kernel, ard_mode,
+                                          noise_kind):
+        X, y = data_small
+        N = len(y)
+        learn_noise = noise_kind == "learned"
+        gp = _make_gp(kernel, ard_mode, learn_noise=learn_noise)
+        fixed = (np.random.default_rng(3).uniform(1e-4, 1e-3, N)
+                 if noise_kind == "fixed_vector" else None)
+        seed_rng(123)
+        gp.fit(X, y, n_restarts=1, noise_var=fixed)
+        gp.clear_prior()
+        theta = gp.get_theta() + 0.1   # off the optimum
+
+        if learn_noise:
+            noise_diag = np.full(N, np.exp(2.0 * theta[-1]))
+        else:
+            noise_diag = np.full(N, 1e-4) + (fixed if fixed is not None else 0.0)
+        ref = _bruteforce_neg_lpl(X, y, theta, kernel, ard_mode,
+                                  learn_noise, noise_diag)
+        if learn_noise:
+            # The noise hyperprior is always on under learn_noise (pseudo_lik.c).
+            ref += 0.5 * (2.0 * theta[-1] + 6.0) ** 2 / 2.25
+
+        assert gp.neg_lpl(theta) == pytest.approx(ref, rel=1e-9)
+
+    @pytest.mark.parametrize("kernel", _KERNELS)
+    def test_gradient_finite_difference_grouped(self, data_small, kernel):
+        """Grouped ARD is not covered by test_gradient_finite_difference."""
+        X, y = data_small
+        gp = _make_gp(kernel, "grouped")
+        seed_rng(123)
+        gp.fit(X, y, n_restarts=1)
+        gp.clear_prior()
+        theta0 = gp.get_theta() + 0.05
+        assert len(theta0) == len(_GROUPS) + 1
+
+        _, grad = gp.neg_lpl_grad(theta0)
+        np.testing.assert_allclose(grad, _fd_grad(gp.neg_lpl, theta0),
+                                   rtol=5e-4, atol=5e-5)
+
+    @pytest.mark.parametrize("learn_noise", [False, True])
+    def test_gradient_finite_difference_with_prior(self, data_small, learn_noise):
+        """FD tests above clear the prior; check value+gradient with it on."""
+        X, y = data_small
+        gp = _make_gp("matern52", "full", learn_noise=learn_noise)
+        seed_rng(123)
+        gp.fit(X, y, n_restarts=1)
+        n_theta = gp.n_theta
+        n_kern = n_theta - int(learn_noise)
+        prior_mean = np.linspace(-1.0, 0.5, n_theta)
+        prior_var = np.linspace(0.5, 2.0, n_theta)
+        theta0 = gp.get_theta() + 0.05
+
+        gp.clear_prior()
+        base = gp.neg_lpl(theta0)
+        gp.set_prior(prior_mean, prior_var)
+        with_prior = gp.neg_lpl(theta0)
+        # The Gaussian prior covers kernel params only; noise has its own.
+        diff = theta0[:n_kern] - prior_mean[:n_kern]
+        assert with_prior - base == pytest.approx(
+            0.5 * np.sum(diff * diff / prior_var[:n_kern]), rel=1e-9)
+
+        _, grad = gp.neg_lpl_grad(theta0)
+        np.testing.assert_allclose(grad, _fd_grad(gp.neg_lpl, theta0),
+                                   rtol=5e-4, atol=5e-5)
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # 3. CV-based multi-restart selection
 # ═══════════════════════════════════════════════════════════════════════

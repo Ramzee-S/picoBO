@@ -78,7 +78,7 @@ jobs:
   # ── Clang build ──────────────────────────────────────────────────────────
   # The core matrix builds with GCC. This job compiles the C engine with Clang
   # and runs the full suite, so portability / UB issues that only Clang's front
-  # end and codegen expose surface here (per the v0.4.0.10 review). It is not
+  # end and codegen expose surface here. It is not
   # -Werror: it gates on the tests passing under a Clang build, and Clang's
   # warnings remain visible in the build log.
   clang-build:

@@ -374,6 +374,9 @@ def test_pending_block_injection_matches_sequential_rank1():
     probes = rng.random((25, d))
 
     def fresh_gp():
+        # Same library-global RNG stream for every fit (hyperopt restarts
+        # draw from it), so the three GPs share their hyperparameters.
+        seed_rng(40)
         gp = GP(d, kernel="matern52", noise=1e-6)
         gp.fit(X0, y0, n_restarts=2)
         return gp
@@ -592,6 +595,7 @@ def test_suggest_batch_unknown_strategy_raises():
 # ── mini batch-BO integration (fast: <=200 evals, d in 2..4) ─────────
 
 def _run_batch_bo(fn, d, strategy, n_init=12, n_batches=12, q=4, seed=0):
+    seed_rng(seed)        # independent of the global RNG state earlier tests left
     rng = np.random.default_rng(seed)
     opt = OptimizerV2(d, refit_strategy="periodic", refit_interval=5,
                       n_restarts=2, n_sobol_candidates=512,

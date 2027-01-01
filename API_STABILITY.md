@@ -19,10 +19,13 @@ changelog and, where practical, preceded by a deprecation period.
 - **`picobo.minimize()`** — one-call optimization. The simplest stable entry
   point.
 - **`picobo.Optimizer`** — the recommended ask/tell engine (v3), using its
-  documented, on-by-default configuration (target standardization, power
-  transform, EI/Thompson alternation, periodic refit). The core methods
-  (`suggest`, `tell`/`tell_one`, construction with the documented core
-  arguments) are supported.
+  documented default configuration, the **quality gear** (target
+  standardization, power transform, Matérn-3/2, dimension-scaled lengthscale
+  prior, amortized bounded refits, trust region, EI/LCB alternation). The
+  gears `preset="quality"` / `"balanced"` / `"fast"` and `preset=None` (stock
+  configuration) are supported. The core methods (`suggest`,
+  `tell`/`tell_one`, construction with the documented core arguments) are
+  supported.
 - **`picobo.GP`** — the supported low-level Gaussian-process interface
   (`fit`, `predict`, `predict_mean`, `predict_full_cov`, `update`, `truncate`,
   `diagnostics`, `set_theta_bounds`, `ei_value_grad`, the acquisition and
@@ -43,8 +46,49 @@ you depend on these.
   legacy/benchmark surface rather than the recommended engine.
 - **`Optimizer`'s experimental flags**, all **off by default**:
   `theta_ensemble`, `input_warping`, `local_penalization`,
-  `adaptive_candidates`, `copula_transform`, `adaptive_y`. These explore
-  research ideas and are less thoroughly exercised than the default path.
+  `adaptive_candidates`, `copula_transform`, `adaptive_y`,
+  `two_stage_screen`. These explore research ideas and are less thoroughly
+  exercised than the default path. (`two_stage_screen` is better tested than
+  the others: in full optimization runs with its current settings it reached
+  the same best values as the default screen, with lower suggest time at
+  larger N. It remains experimental: its signature and settings may still
+  change.)
+- **Trust-region tuning knobs** (`tr_length_init`, `tr_length_min`,
+  `tr_length_max`, `tr_success_tol`, `tr_failure_tol`) — the TuRBO-style
+  trust region itself (`trust_region=True`) is part of every gear and thus
+  supported through the gears; the knob set and adaptation rule may still
+  change.
+- **Amortized-refit knobs** (`amortized_max_iter`, `amortized_interval`) —
+  the bounded warm-refit strategy (`refit_strategy="amortized"`) is part of
+  every gear and thus supported through the gears; cadence semantics and
+  knob names may still change.
+  The backing `GP.fit_warm(max_iter=, factr=, pgtol=)` keyword extensions
+  are experimental with it.
+- **`dsp_sigma`** — width of the dimension-scaled lengthscale prior
+  (`theta_prior="dsp"`, part of the quality gear).
+- **`Optimizer.suggest_batch` / `Optimizer.tell_batch`** — v3 batch
+  suggestion with `strategy="kb"` (fantasy liar loop) and
+  `strategy="ts_rff"` (pathwise RFF Thompson batch). The full batch menu
+  (`bucb`/`ts_joint`/`qei`/`lp`) remains on `OptimizerV2.suggest_batch`.
+- **`GP` fixed per-point observation noise** — `set_noise_vector`,
+  `get_noise_vector`, `clear_noise_vector`, `has_noise_vector`, and the
+  `noise_var=` keywords on `fit`/`fit_warm`/`update`/`update_batch`
+  (stochastic-kriging / FixedNoiseGP pattern). Off by default; scalar-noise
+  behavior is unchanged unless used.
+- **`Optimizer`'s `screen_cache` flag and `GP.set_screen_cache` /
+  `GP.screen_cache_enabled`** — opt-in acquisition screen K* cache: the C
+  suggest paths reuse the static candidate set's cross-kernel across BO
+  steps (one appended row per tell) instead of rebuilding it every
+  suggest. Bit-identical results on the element-wise kernel paths
+  (Matern kernels, ARD RBF; isotropic RBF may differ by ~1 ulp);
+  deterministic samplers only. Off by default.
+- **Batched gradient / two-stage screening methods on `GP`** —
+  `acquisition_ei_grad` (batched EI values + analytic gradients),
+  `posterior_grad_batch` (batched mean/std + their gradients), and
+  `optimize_ei_two_stage` (mean-only screen → EI top-K → refinement).
+  Signatures and behavior may change; the boundary-validation contract
+  (malformed input raises `ValueError`) applies to them like the supported
+  `GP` methods.
 - **`picobo.fit_auto`** and **`picobo.PathwiseSampler`** — supporting
   functionality that may evolve.
 - **`picobo.PicoBOSurrogate`** — a compatibility adapter for the COBO surrogate
@@ -71,7 +115,22 @@ picoBO uses one consistent policy for reporting failures:
   memory to *grow* an existing model, it raises `MemoryError` and the
   previous fit is left unchanged (the model stays usable). If the C
   acquisition optimizer cannot allocate its candidate buffers,
-  `optimize_ei`/`optimize_lcb` raise `MemoryError`.
+  `optimize_ei`/`optimize_lcb` raise `MemoryError`. The batched acquisition
+  evaluators (`acquisition_ei`/`acquisition_lcb`/`acquisition_pi`,
+  `acquisition_ei_grad`, `posterior_grad_batch`) likewise raise
+  `MemoryError` if their own work arrays cannot be allocated. Not yet
+  reported by `acquisition_ei`/`acquisition_lcb`/`acquisition_pi`: an
+  allocation failure inside the prediction step, or a call on a model that
+  was never fitted (fit the model first). `set_learn_noise` raises
+  `MemoryError` if the resized hyperparameter arrays cannot be allocated,
+  and leaves the model (native and Python state) unchanged.
+- **Changing parameters after fitting invalidates the fit.** `set_theta`,
+  `set_noise`, `set_noise_vector`, `clear_noise_vector`, `set_learn_noise`,
+  and `set_ard_mode` on a fitted model mark the cached decomposition stale:
+  `predict`/acquisition/`update`/`truncate` calls raise `RuntimeError`
+  (rather than silently combining new parameters with a decomposition built
+  under the old ones) until `recompute()` or a (re)fit rebuilds it. A failed
+  `recompute()` follows the numerical-failure policy below.
 - **Numerical fit failure is loud and sticky.** If a `fit`/`fit_warm`/
   `fit_adaptive`/`update`/`update_batch` cannot factorize the kernel (a singular
   matrix that jitter cannot rescue), it emits a `RuntimeWarning` and marks the

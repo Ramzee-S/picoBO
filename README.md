@@ -1,52 +1,61 @@
 # picoBO
 
-**Lightning-fast Bayesian Optimization for small evaluation budgets.**
+**Bayesian optimization with a C core, for small evaluation budgets.**
 
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+picoBO is a beta version under further development. Bug reports are welcome
+as GitHub issues.
+
+[![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86--64-lightgrey.svg)
-![Status](https://img.shields.io/badge/status-work--in--progress-orange.svg)
+![Status](https://img.shields.io/badge/status-beta-orange.svg)
 
-picoBO aims to enable high-performing, *fast* Bayesian Optimization (BO) for
+picoBO aims to make Bayesian Optimization (BO) fast for
 optimization problems with **small evaluation budgets** (roughly **N < 500**)
-and **low-medium input dimensions**: the recommended range is **D ≤ 25**. 
+and **low-medium input dimensions**: the recommended range is **up to about 20 dimensions**.
 At higher dimensions, GP surrogate quality at small budgets starts to degrade 
 (consider `ard_mode="isotropic"` or `"grouped"` there).
 
-Many popular BO packages (e.g. BoTorch, HEBO) are designed for *expensive*
+Many popular BO packages (e.g. BoTorch, HEBO) are designed mainly for *expensive*
 optimization problems, where the cost of each function evaluation dominates the
 overhead of GP fitting and acquisition optimization. But BO can also be useful when
 computational resources and time are limited and each function evaluation is
-cheap enough to be comparable to that overhead. In this regime the conventional BO machinery
-itself becomes the bottleneck, and an efficient implementation can dramatically
-improve the speed and throughput of the optimization.
+cheap enough to be comparable to that overhead. In this regime the BO machinery
+itself can become the bottleneck, and a more efficient implementation can shorten
+the run time and raise the throughput of the optimization.
 
 picoBO provides such an implementation: **the compute-heavy work runs in C** —
 kernels, Cholesky with rank-1 updates, L-BFGS-B hyperparameter optimization, and
 acquisition optimization — so there is no Python (and no autodiff) in the numerical
 hot path. Python orchestrates the ask/tell loop, applies transforms and batch
 strategies, and calls your objective; the per-iteration GP and acquisition cost
-that dominates small-budget BO stays in C. On small-budget problems picoBO
-completes full BO loops **tens to hundreds of times faster** than BoTorch and
-HEBO, at comparable or better solution quality.
+that dominates small-budget BO stays in C. In earlier measurements
+(two small-budget benchmarks with D = 5–6, one CPU core, an earlier picoBO
+version), a full BO loop took 0.2–0.3 s with picoBO, 11–25 s with BoTorch and
+about two minutes with HEBO; the final values were similar on Hartmann-6, and on
+Ackley picoBO ended between BoTorch and HEBO.
 
 Beyond speeding up individual runs, picoBO is also designed for **batched GP
 fitting and batched optimization runs** — fitting many GP models or running many
 optimizations simultaneously. This is convenient for benchmarking optimizer
 performance, algorithm selection, and hyperparameter tuning.
 
-> **Status:** work in progress, but already usable. APIs may still change.
+> **Status:** beta; APIs may still change.
 
 ## Why it matters
 
 <p align="center">
-  <img src="assets/objective_vs_time.png" alt="Objective vs. wall-clock time: picoBO reaches comparable solutions tens-to-hundreds of times sooner than BoTorch and HEBO" width="100%">
+  <img src="assets/objective_vs_time.png" alt="Best objective vs. wall-clock time for picoBO, BoTorch and HEBO on Hartmann-6 and Ackley" width="100%">
 </p>
 
-Best objective found versus **wall-clock time** on two standard benchmarks (mean
-over 15 seeds). picoBO reaches solutions of comparable or better quality **tens
-to hundreds of times sooner**. On a log-time axis, the horizontal gap between the
-curves *is* the speedup.
+**picoBO reaches solutions of comparable quality in a fraction of the time.**
+A full optimization run takes about 0.2–0.3 s with picoBO, 11–25 s with BoTorch
+and about two minutes with HEBO — tens to hundreds of times longer. On
+Hartmann-6 all three reach similar final values; on Ackley picoBO ends between
+BoTorch and HEBO. Best objective versus **wall-clock time** on two standard
+benchmarks (mean over 15 seeds, measured with picoBO 0.4.0, July 2026); the
+legends give the total loop times, and on the log-time axis the horizontal gap
+between the curves is the ratio of the run times.
 
 <sub>Per-iteration times are approximated by distributing each run's measured
 total time across its iterations, so the horizontal separation between methods is
@@ -66,8 +75,8 @@ result = minimize(
 print(f"Best: y={result['best_y']:.6f} at x={result['best_x']}")
 ```
 
-Just want a **fast GP regressor** (no BO loop)? Jump to
-[Raw Gaussian process — `GP`](#raw-gaussian-process--gp-picobo-as-a-fast-standalone-regressor):
+Just want a **GP regressor** (no BO loop)? Jump to
+[Raw Gaussian process — `GP`](#raw-gaussian-process--gp-picobo-as-a-standalone-regressor):
 `fit_adaptive` → `predict` → `diagnostics()` (analytic O(N) LOO — no refit loop).
 
 More runnable examples in [`examples/`](examples/): one-line `minimize`, the
@@ -75,7 +84,10 @@ ask/tell loop, the low-level GP, and noisy objectives.
 
 ## Installation
 
-**Platform:** Linux x86-64 (primary; prebuilt wheels). Also builds from source
+If you are upgrading from 0.4.0.13, see the [changelog](CHANGELOG.md) for
+changes to the optimizer defaults and C API.
+
+**Platform:** Linux x86-64 (primary). Also builds from source
 and passes the full test suite on Linux aarch64 / ARM64 — tested on an NVIDIA
 Jetson. macOS and Windows are not supported yet.
 
@@ -105,7 +117,7 @@ cd picoBO
 pip install .          # or: ./install.sh   (detects a good BLAS, then installs)
 ```
 
-### Option 2 — Prebuilt wheel (Linux x86-64, when available)
+### Option 2 — Prebuilt wheel (Linux x86-64)
 
 Self-contained wheels bundle a known-good OpenBLAS, so there is nothing to
 compile. **Wheels are provided on a best-effort basis and are not guaranteed for
@@ -144,7 +156,7 @@ export PYTHONPATH="$PWD/python:$PYTHONPATH"
 ### A note on BLAS
 
 A source install pins a known-good OpenBLAS automatically (`scipy-openblas32`),
-and `import picobo` self-checks the linked BLAS, so the default just works. To
+and `import picobo` self-checks the linked BLAS, so the default needs no setup. To
 understand the buggy-Cholesky caveat or build against a different BLAS (system
 OpenBLAS, MKL), see [`BLAS.md`](BLAS.md).
 
@@ -174,7 +186,6 @@ result = minimize(
     d=5,                # dimensions
     budget=100,         # total evaluations (including initial design)
     bounds=[(0, 1)] * 5,
-    kernel="matern32",
     seed=42,
 )
 # result['best_x'], result['best_y'], result['X'], result['y'], result['history']
@@ -187,7 +198,7 @@ from picobo import Optimizer
 import numpy as np
 from scipy.stats.qmc import Sobol
 
-opt = Optimizer(n_dim=5, kernel="matern32")   # strong defaults (see below)
+opt = Optimizer(n_dim=5)   # quality gear by default (see below)
 
 X = Sobol(5, scramble=True, seed=42).random(20)
 y = np.array([objective(x) for x in X])
@@ -228,9 +239,9 @@ optimization (`suggest(pending=...)`; see `examples/06_async_pool.py`). The
 strategies, their costs, and the batch-refit/reproducibility details are
 documented in [`README_DETAIL.md`](README_DETAIL.md#batch--asynchronous-bo).
 
-### Raw Gaussian process — `GP` (picoBO as a fast standalone regressor)
+### Raw Gaussian process — `GP` (picoBO as a standalone regressor)
 
-picoBO is a fast GP **regressor** in its own right — you don't need the BO loop.
+picoBO can also be used as a GP **regressor** on its own — you don't need the BO loop.
 Fit it, predict, and validate the fit **without a refit-per-point loop**:
 
 ```python
@@ -271,7 +282,8 @@ them on.** In brief:
 - `fit_auto(X, y)` — cross-model kernel/ARD selection by LOO/k-fold NLPD.
 - `theta_prior="dsp"` / `gp.set_prior(...)` — hyperpriors for MAP fitting.
 - `warm_restarts`, `refit_strategy="adaptive"` — escape stale optima / refit
-  early when the surrogate degrades.
+  early when the surrogate degrades; `refit_strategy="amortized"` spreads the
+  refit across suggests for a flat per-step latency.
 
 Each is tagged FAST (safe inside the BO loop) or SLOW (offline fitting), with
 costs, code, and the hyperprior/refit semantics, in
@@ -279,10 +291,10 @@ costs, code, and the hyperprior/refit semantics, in
 
 ## Batched use
 
-picoBO is built to run **many GPs / many optimizations at once** efficiently
+picoBO is designed to run **many GPs / many optimizations at once**
 (lightweight per-model state, cache-friendly C routines, and thread pinning),
-which makes large benchmarking sweeps, algorithm selection, and hyperparameter
-studies practical. An optional adapter (`picobo.PicoBOSurrogate`) also lets
+which helps with large benchmarking sweeps, algorithm selection, and
+hyperparameter studies. An optional adapter (`picobo.PicoBOSurrogate`) also lets
 picoBO plug into the COBO constrained-BO framework — not required for standard
 unconstrained use.
 
@@ -303,10 +315,14 @@ Stability tiers (supported / experimental / internal) are defined in
 
 ## Configuration reference
 
-`Optimizer` ships strong defaults — Matérn 5/2, target standardization + power
-transform, joint noise learning, periodic warm refits, EI/Thompson alternation,
-and a Sobol-screened C acquisition optimizer — so most users never touch them.
-For the fast configuration, pass `preset="fast"` to `Optimizer` or `minimize`.
+`Optimizer`'s default is the **quality gear**: Matérn 3/2 GP with
+target standardization + power transform, joint noise learning, a
+dimension-scaled lengthscale prior, amortized bounded refits, a trust region,
+EI/LCB alternation and a Sobol-screened C acquisition optimizer; most users
+need not change it. Two lighter **gears** trade some search effort for lower
+overhead: `preset="balanced"` and `"fast"` (accepted by `Optimizer` and
+`minimize`); `preset=None` selects the stock configuration. See
+[`README_DETAIL.md`](README_DETAIL.md#configuration-reference).
 
 The **complete parameter table** (every default, the refit strategies, and the
 opt-in speed knobs) is in
@@ -330,17 +346,6 @@ External: OpenBLAS/MKL (BLAS/LAPACK), L-BFGS-B (Fortran)
 
 ## Performance
 
-Full BO loops on an Intel Xeon, single CPU core, sphere D=5:
-
-| N | picoBO | BoTorch CPU | HEBO | Speedup vs BoTorch | Speedup vs HEBO |
-|---|--------|-------------|------|-------------------:|----------------:|
-| 60  | 0.5s | 14s  | 85s  | 28× | 170× |
-| 120 | 1.7s | 83s  | 171s | 49× | 100× |
-| 200 | 4.0s | 51s  | --   | 13× | --   |
-
-(The table is single-core; the default thread policy below makes a single loop
-somewhat faster than these numbers.)
-
 ### BLAS threads
 
 picoBO's heavy linear algebra (Cholesky factorizations, matrix products) runs in
@@ -361,9 +366,10 @@ own BLAS, chosen from the training-set size `N` at each fit:
 
 The cap of 4 is a small constant, deliberately **not** scaled to the core count.
 Across machines from 14 to 104 cores the single-process speed knee sits at ~4
-threads for the whole target range (`N < ~500`): going 1 → 2 → 4 threads is a
-clear win, while 4 → 16 is flat and eventually *regresses* once threads exceed
-useful parallelism. Using every core is consistently the **slowest** option.
+threads for the whole target range (`N < ~500`): going 1 → 2 → 4 threads
+helped, while 4 → 16 was flat and eventually *regressed* once threads exceeded
+useful parallelism. Using every core was the **slowest** option in these
+measurements.
 
 This only controls picoBO's own linked OpenBLAS — numpy and scipy bundle their
 own separate BLAS libraries and are unaffected.
@@ -409,22 +415,37 @@ you. picoBO is not thread-safe within a process, so always parallelize with
 
 ## Citing picoBO
 
-If you use picoBO in your research, please cite:
+If you use picoBO in your research, please cite the software and record
+the Git commit used for your experiments.
 
 ```bibtex
-@article{sala2026picobo,
-  title  = {pico{BO}: A Small, Fast Gaussian Process Engine for Bayesian Optimization},
-  author = {Sala, R.},
-  year   = {2026}
+@software{sala2026picobo,
+  title   = {pico{BO}},
+  author  = {Sala, R.},
+  year    = {2026},
+  version = {0.4.1.1},
+  url     = {https://github.com/Ramzee-S/picoBO}
 }
 ```
 
-A `CITATION.cff` is included, so GitHub's "Cite this repository" button will
-generate this for you.
+GitHub uses [CITATION.cff](CITATION.cff) for its “Cite this repository” button.
 
 ## License
 
-picoBO is released under the MIT License (see [`LICENSE`](LICENSE)). It bundles
-L-BFGS-B (BSD-3-Clause) and links BLAS/LAPACK at runtime; see
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for details.
-</content>
+Copyright (c) 2026 Ramses Sala
+
+This revision of picoBO is licensed under the [GNU Affero General Public
+License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+
+Third-party components retain their own licenses. picoBO bundles
+L-BFGS-B (BSD-3-Clause) and Sobol polynomials from the table of S. Joe and
+F. Y. Kuo (BSD-style), and links BLAS/LAPACK at runtime. The prebuilt binary wheels also
+bundle OpenBLAS with LAPACK (BSD-3-Clause), `libgfortran` (GPL-3.0 with the GCC
+Runtime Library Exception) and `libquadmath` (LGPL, version 2 or later). See
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`licenses/`](licenses/)
+for the license texts.
+
+## No warranty
+
+picoBO is provided "as is", without warranty of any kind, express or implied;
+see [`LICENSE`](LICENSE).

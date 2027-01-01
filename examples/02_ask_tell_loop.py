@@ -1,6 +1,6 @@
 """Full-control Bayesian optimization with the ask/tell interface.
 
-Use `Optimizer` (the recommended full-quality configuration) when you want
+Use `Optimizer` (the recommended configuration) when you want
 to drive the loop yourself -- e.g. to evaluate the objective on a cluster, add
 custom stopping rules, or mix in your own candidates.
 
@@ -22,10 +22,10 @@ def branin(x):
 
 
 d, budget, n_init = 2, 60, 8
-# The default Optimizer config standardizes targets and applies a power
-# transform, which matters on objectives with a wide value range like Branin
-# (~0.4 to ~300). See README "Configuration Reference".
-opt = Optimizer(n_dim=d, kernel="matern52")
+# The default Optimizer config (the "quality" gear) standardizes targets and
+# applies a power transform, which matters on objectives with a wide value
+# range like Branin (~0.4 to ~300). See README "Configuration Reference".
+opt = Optimizer(n_dim=d)
 
 # Initial design (Sobol is a good default).
 X = Sobol(d, scramble=True, seed=0).random(n_init)

@@ -5,8 +5,6 @@ name: wheels
 # tested with the numerics self-check before they are kept or uploaded.
 #
 # Publishing uses PyPI "Trusted Publishing" (OIDC) — no API tokens are stored.
-# See dev/notes/PYPI_RELEASE.md for the one-time PyPI-side setup and the exact
-# release steps.
 #
 # PUBLISHING IS MANUAL-DISPATCH-ONLY. Nothing git-driven ever uploads to PyPI:
 # a push, a tag, and a GitHub Release all build artifacts at most. A PyPI/TestPyPI

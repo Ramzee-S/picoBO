@@ -1,4 +1,4 @@
-/* picobo.h — Lightning-fast Gaussian Process for Bayesian Optimization
+/* picobo.h — Gaussian Process engine for Bayesian Optimization
  *
  * API STABILITY: this C interface is INTERNAL and carries no stability
  * guarantee — it may change between any two releases without notice or a
@@ -132,13 +132,28 @@ void        gp_destroy(gp_model_t* model);
 /* ── Configuration ────────────────────────────────────────────── */
 
 void gp_set_normalize(gp_model_t* model, int normalize);
+/* EXPERIMENTAL: opt-in acquisition screen K* cache.
+ * When enabled, the C suggest paths (gp_optimize_ei / gp_optimize_lcb /
+ * gp_optimize_ei_two_stage) reuse the static candidate set's cross-kernel
+ * across calls, appending one row per new training point instead of
+ * rebuilding (deterministic samplers only: sobol / halton). Results are
+ * bit-identical to the uncached path for the element-wise kernel configs
+ * (all Matern kernels, ARD RBF); the isotropic-RBF BLAS path may differ
+ * by ~1 ulp on appended rows. Off by default. May change or be removed. */
+void gp_set_screen_cache(gp_model_t* model, int enable);
+int  gp_get_screen_cache(const gp_model_t* model);
 /* Copy the stored per-dimension X_min / X_range (length D each; either may be
  * NULL) and return whether X-normalization is active (0/1). Exposes the exact
  * input scaling the model applies, e.g. for Python-side pathwise sampling. */
 int  gp_get_normalization(const gp_model_t* model,
                           double* x_min_out, double* x_range_out);
 void gp_set_noise(gp_model_t* model, double noise_var);
-void gp_set_learn_noise(gp_model_t* model, int flag);
+/* Enable/disable joint noise learning. Resizes the theta/bound arrays
+ * (adds/removes the trailing log-noise entry). Returns 0 on success
+ * (including a no-op when the flag is unchanged); GP_STATUS_ENOMEM if the
+ * resized arrays could not be allocated, in which case the model is left
+ * completely unchanged (previous theta layout and flag stay valid). */
+int  gp_set_learn_noise(gp_model_t* model, int flag);
 double gp_get_noise_var(const gp_model_t* model);
 
 /* ── Fixed per-point observation noise (optional, off by default) ──
@@ -211,6 +226,20 @@ double gp_fit_warm_restarts(gp_model_t* model,
                             const double* X, int N, int D,
                             const double* y, int n_restarts);
 
+/* As gp_fit_warm_restarts, but caps L-BFGS-B at max_iter iterations per
+ * restart (gp_fit_warm_restarts is equivalent to max_iter = 50) and lets
+ * the caller loosen the L-BFGS-B convergence tolerances — factr/pgtol <= 0
+ * keep the standard quality tolerances (1e4 / 1e-6). A small max_iter with
+ * loose tolerances drives the amortized/bounded refit policy: warm-started
+ * from the current (one-step-stale) theta, a few iterations track the
+ * optimum, so the refit can run every suggest instead of a full refit every
+ * refit_interval tells. max_iter < 1 is clamped to 1. */
+double gp_fit_warm_restarts_maxiter(gp_model_t* model,
+                                    const double* X, int N, int D,
+                                    const double* y, int n_restarts,
+                                    int max_iter,
+                                    double factr, double pgtol);
+
 double gp_update(gp_model_t* model,
                  const double* x_new, double y_new);
 
@@ -248,7 +277,13 @@ int picobo_set_blas_threads(int n);
 int picobo_get_blas_threads(void);
 int picobo_can_control_blas_threads(void);
 
-void gp_recompute(gp_model_t* model);
+/* Rebuild the decomposition (Cholesky, alpha, LML) from the CURRENT
+ * hyperparameters and training data — required after gp_set_theta /
+ * gp_set_noise / gp_set_noise_vector / gp_set_learn_noise on a fitted
+ * model. Returns 0 on success (including the N == 0 no-op);
+ * GP_STATUS_EFAIL if the factorization failed, in which case the model is
+ * marked unfitted. */
+int gp_recompute(gp_model_t* model);
 
 /* Roll back the active training set to its first `n` points and rebuild the
  * decomposition (used to undo fantasy rank-1 updates in batch acquisition).
@@ -300,17 +335,65 @@ void gp_predict_full_cov(const gp_model_t* model,
 
 /* ── Acquisition ──────────────────────────────────────────────── */
 
-void gp_acquisition_ei(const gp_model_t* model,
-                       const double* X_cand, int M,
-                       double f_best, double* ei_out);
+/* Status codes for the batched acquisition evaluators below. A resource
+ * failure is reported instead of silently emitting a plausible-looking
+ * all-zero acquisition surface; on any nonzero status the output buffers
+ * are left untouched. */
+#define GP_STATUS_OK      0   /* success                                  */
+#define GP_STATUS_EINVAL -1   /* invalid arguments or unusable model      */
+#define GP_STATUS_ENOMEM -2   /* workspace allocation failed              */
+#define GP_STATUS_EFAIL  -3   /* numerical failure (e.g. factorization)   */
 
-void gp_acquisition_lcb(const gp_model_t* model,
-                        const double* X_cand, int M,
-                        double kappa, double* lcb_out);
+int gp_acquisition_ei(const gp_model_t* model,
+                      const double* X_cand, int M,
+                      double f_best, double* ei_out);
 
-void gp_acquisition_pi(const gp_model_t* model,
+int gp_acquisition_lcb(const gp_model_t* model,
                        const double* X_cand, int M,
-                       double f_best, double* pi_out);
+                       double kappa, double* lcb_out);
+
+int gp_acquisition_pi(const gp_model_t* model,
+                      const double* X_cand, int M,
+                      double f_best, double* pi_out);
+
+/* EXPERIMENTAL — batched EI value + analytic gradient over M candidates in
+ * one BLAS-3 pass (2 dtrsm + 2 dgemm). ei_out has length M; grad_out is
+ * M x D column-major (lda M, same layout as X_cand): grad_out[m + j*M] =
+ * d(EI)/dx_j at candidate m, in the original input space. grad_out == NULL
+ * falls back to gp_acquisition_ei. Values/gradients match gp_acquisition_ei
+ * and gp_ei_value_grad exactly. Returns GP_STATUS_* (outputs untouched on
+ * failure). May change or be removed. */
+int gp_acquisition_ei_grad(const gp_model_t* model,
+                           const double* X_cand, int M,
+                           double f_best,
+                           double* ei_out, double* grad_out);
+
+/* EXPERIMENTAL — two-stage EI maximization: stage 1 screens n_candidates
+ * quasi-random points by posterior MEAN only (no O(N^2 M) solve), stage 2
+ * evaluates full EI on the n_stage2 lowest-mean candidates (clamped to
+ * [1, n_candidates]) and refines from the top n_local_starts. Same
+ * conventions as gp_optimize_ei (returns best EI, NAN on invalid args or
+ * allocation failure). May change or be removed. */
+double gp_optimize_ei_two_stage(gp_model_t* model,
+                                const double* lb, const double* ub,
+                                double f_best,
+                                int n_candidates, int n_stage2,
+                                int n_local_starts, int max_lbfgs_iter,
+                                int sampler,
+                                double* x_best_out);
+
+/* EXPERIMENTAL — batched posterior + gradients: mu, std (length M) and
+ * dmu/dx, dstd/dx (M x D col-major, lda M, same layout as X_cand), all in
+ * one BLAS-3 pass. The modular screening primitive: any acquisition score
+ * (UCB potentials, sigma-gradient exploration credits, ...) can be
+ * assembled from these in the caller. dmu_out/dstd_out may be NULL.
+ * std/dstd match gp_predict / posterior_value_grad conventions (dstd = 0
+ * where std < 1e-12). Returns GP_STATUS_* (outputs untouched on failure).
+ * May change or be removed. */
+int gp_posterior_grad_batch(const gp_model_t* model,
+                            const double* X_cand, int M,
+                            double* mu_out, double* std_out,
+                            double* dmu_out, double* dstd_out);
 
 /* ── Acquisition optimization (C-level, no Python callbacks) ──── */
 

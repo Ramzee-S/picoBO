@@ -13,8 +13,8 @@ library's ``gp_version()``. This test closes the loop by pinning every declared
 location to the canonical ``pyproject.toml`` value, so a release that bumps one
 file but forgets another fails CI instead of shipping inconsistent metadata.
 
-Treat ``pyproject.toml`` as the source of truth; ``scripts/set_version.py``
-rewrites all locations from it in one step.
+Treat ``pyproject.toml`` as the source of truth and update the version in all
+places listed above.
 
 When picoBO is imported from an installed wheel (no source tree alongside), the
 repo files are absent and the file-based checks skip -- the C-vs-Python check in

@@ -4,6 +4,138 @@ All notable changes to picoBO are documented here. The format loosely follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 semantic versioning.
 
+## [0.4.1.1] - 2026-12-31
+
+**Upgrading from 0.4.0.13** — The new default optimizer settings change
+the sequence of suggested points. Pass `preset=None` to `Optimizer` or
+`minimize()` to retain the previous defaults. See **Changed** below for
+the updated meaning of `preset="fast"` and changes to the C API.
+
+### Added
+- **Gears: `preset="quality"`, `"balanced"`, `"fast"`** on `Optimizer` and
+  `minimize()`. Named configurations of existing options (pure aliases,
+  bit-identical to passing the options explicitly): a Matérn-3/2 GP with
+  amortized bounded refits, a trust region and EI/LCB alternation;
+  "quality" adds a dimension-scaled lengthscale prior, "balanced" trades
+  search effort for about 2× lower overhead, "fast" additionally thins the
+  bounded refits. `picobo.optimizer.GEAR_PRESETS` lists the exact options.
+- **Amortized hyperparameter refit on `Optimizer`
+  (`refit_strategy="amortized"`).** Instead of cheap rank-1 updates plus one
+  full multi-iteration warm refit every `refit_interval` tells (a per-step
+  cost spike), it runs a bounded, loose-tolerance warm refit
+  (`amortized_max_iter` L-BFGS iterations, default 15) every
+  `amortized_interval` tells (default 1, or `"auto"` for a geometric-in-N
+  cadence). The Yeo-Johnson lambda is refreshed at the `refit_interval`
+  cadence; the standardization mean/std are re-estimated at every bounded
+  refit. New C entry `gp_fit_warm_restarts_maxiter` and
+  `GP.fit_warm(max_iter=, factr=, pgtol=)` back it.
+- **Trust-region local search on `Optimizer` (`trust_region=True`).** A
+  TuRBO-style adaptive box around the incumbent (per-dimension side scaled by
+  the ARD lengthscales) restricts each `suggest`'s acquisition search; the box
+  grows and shrinks from the `tell` success/failure history and
+  soft-restarts below its minimum size. Knobs: `tr_length_init`,
+  `tr_length_min`, `tr_length_max`, `tr_success_tol`, `tr_failure_tol`.
+- **Experimental acquisition speedups** (experimental tier):
+  - `Optimizer(screen_cache=True)` / `GP.set_screen_cache(True)`: reuses the
+    acquisition screen's cross-kernel `K(X_train, X_cand)` across BO steps,
+    appending one row per `tell`. Bit-identical results for Matérn kernels and
+    ARD RBF; deterministic candidate samplers (`sobol`/`halton`) only. The
+    "balanced" and "fast" gears set it, but it has no effect while the trust
+    region is active (the moving box changes the candidate set every step);
+    it only speeds up runs with `trust_region=False`.
+  - `Optimizer(two_stage_screen=True)` (off by default): two-stage EI
+    maximization in C — a posterior-mean screen, full EI on the lowest-mean
+    eighth (at least 64 points), then the usual L-BFGS-B refinement.
+  - New `GP` methods `acquisition_ei_grad`, `posterior_grad_batch` and
+    `optimize_ei_two_stage` (C: `gp_acquisition_ei_grad`,
+    `gp_posterior_grad_batch`, `gp_optimize_ei_two_stage`).
+- **Comparison examples** `07_vs_botorch.py` (Hartmann-6 vs. BoTorch),
+  `08_vs_cma.py` and `09_hpo_vs_cma.py` (vs. CMA-ES, including an MLP
+  hyperparameter-tuning task) and `10_ard_active_dims.py` (ARD lengthscales
+  identify the active inputs), plus `make_overview.py` and the self-contained
+  `benchmarks_overview.html`.
+  Optional backends are skipped when not installed. The comparison scripts
+  use `preset=None`.
+
+### Changed
+- **The default configuration is now the "quality" gear** (`Optimizer` and
+  `minimize()`: `preset="quality"` by default), so amortized refits and the
+  trust region are on by default. Results of a plain `Optimizer(d)` /
+  `minimize(f, d, budget)` call change accordingly; `preset=None` restores
+  the previous default configuration exactly (bit-identical trajectories).
+- **Explicitly passed options always win over a gear.** On `Optimizer`, the
+  options a gear can set (`kernel`, `n_restarts`, `refit_strategy`,
+  `refit_interval`, `n_sobol_candidates`, `n_local_starts`,
+  `max_local_iters`, `acq_strategy`, `acq_lcb_freq`, `trust_region`,
+  `theta_prior`, `screen_cache`, `amortized_interval`) now default to `None`
+  and resolve as explicit value > gear value > stock value. `minimize()`
+  exposes only part of them (`kernel`, `n_restarts`, `refit_strategy`,
+  `refit_interval`, `n_sobol_candidates`, `n_local_starts`, `theta_prior`,
+  and `max_lbfgs_iter`, which sets `max_local_iters`); these also default to
+  `None` and resolve the same way; the other gear options always take the
+  gear's value (or the stock value with `preset=None`).
+- **`preset="fast"` now selects the "fast" gear.** Its previous meaning
+  (`refit_interval="auto"` + `n_sobol_candidates="auto"` on the default
+  configuration) is available with `preset=None` plus those two options.
+- **Parameter setters on a fitted `GP` now invalidate the cached
+  decomposition.** After `set_theta`, `set_noise`, `set_noise_vector`,
+  `clear_noise_vector`, `set_learn_noise` or `set_ard_mode` on a fitted
+  model, `predict`, acquisition, `update` and `truncate` calls raise
+  `RuntimeError` until `recompute()` or a (re)fit rebuilds the
+  factorization; previously they silently combined the new parameters with
+  the old decomposition. `recompute()` now reports failure under the
+  standard numerical-failure policy. The built-in optimizers are unaffected.
+- **C API:** `gp_acquisition_ei`, `gp_acquisition_lcb`,
+  `gp_acquisition_pi`, `gp_set_learn_noise` and `gp_recompute` now return
+  an `int` status (`GP_STATUS_*` codes in `picobo.h`) instead of `void`.
+- **`Optimizer(local_penalization=True)` documentation** now states that it
+  is a single-point repulsion from already-evaluated points, distinct from
+  the batch local-penalization strategy of `OptimizerV2.suggest_batch`
+  (`strategy="lp"`); its automatic radius is now computed deterministically.
+- **`install.sh`** now fails when the CMake configure/build or the
+  `pip install` step fails, instead of continuing (and possibly testing an
+  older library).
+
+### Fixed
+- **Allocation failures of the batched acquisition evaluators' own work
+  arrays are now reported** (`MemoryError`) instead of silently returning
+  zeros (`GP.acquisition_ei` / `acquisition_lcb` / `acquisition_pi` and the
+  batched gradient evaluators). Not yet covered: an allocation failure inside
+  the prediction step, and calls on a model that was never fitted.
+- **`GP.set_learn_noise` can no longer desynchronize Python and C state.**
+  If the native resize of the hyperparameter arrays fails, it raises
+  `MemoryError` and leaves the model unchanged.
+- **A failed full-recompute fallback inside a rank-1 `update` no longer
+  returns a stale log-marginal-likelihood**; the numerical-failure policy
+  applies instead.
+
+### Tests
+- New suites for the gears (`test_gear_presets.py`), the screen cache
+  (`test_screen_cache.py`), the batched gradient and two-stage screen
+  (`test_acq_grad_batch.py`) and the parameter/decomposition consistency
+  contracts (`test_state_consistency.py`); trust-region and amortized-refit
+  coverage in `test_optimizer_v3.py`.
+- Independent reference for the LOO pseudo-likelihood
+  (`TestPseudoLikelihoodReference` in `tests/test_cv_fitting.py`): literal
+  leave-one-out conditioning across all kernels × ARD modes × noise modes,
+  plus finite-difference gradient checks for grouped ARD and active theta
+  priors.
+- Order-independence: tests that depend on the library-global RNG reseed
+  it, environment-dependent cases run in fresh processes, and the BLAS
+  thread resolver has in-process coverage.
+
+### Docs
+- README, `README_DETAIL.md` and `API_STABILITY.md` describe the gears, the
+  amortized refit, the trust region and the experimental flags; the
+  configuration table shows gear and stock values.
+- `examples/README.md` lists the comparison examples.
+- The README includes a repository citation and a short no-warranty note.
+- `THIRD_PARTY_NOTICES.md` now covers the Sobol polynomials from the Joe–Kuo table and
+  gives the full license texts of the libraries bundled in the binary wheels
+  (with the GPL-3.0, GCC Runtime Library Exception and LGPL-2.1 texts in
+  `licenses/`); the wheel build now includes these files. `SECURITY.md` names
+  GitHub private vulnerability reporting as the only contact.
+
 ## [0.4.0.13] - 2026-08-21
 
 Patch release: one bugfix over 0.4.0.12, plus regression tests.
@@ -171,9 +303,9 @@ native C-ABI test executables run under CTest.
 
 ### Added
 - `tests/test_input_validation.py` — 31 malformed-input regression tests.
-- `tests/test_version_consistency.py` and `scripts/set_version.py` — the version
-  string is now single-sourced from `pyproject.toml` and enforced across
-  `__init__.py`, `src/picobo_internal.h`, and `CITATION.cff` by CI.
+- `tests/test_version_consistency.py` — the version string is now
+  single-sourced from `pyproject.toml` and enforced across `__init__.py`,
+  `src/picobo_internal.h`, and `CITATION.cff` by CI.
 - `CONTRIBUTING.md`, `SECURITY.md`, and `API_STABILITY.md`.
 - **Native C-ABI tests.** `tests/test_gp.c` and `tests/test_kernel.c` exercise
   the C engine directly (create/fit/predict/update/truncate, posterior and
@@ -195,7 +327,7 @@ native C-ABI test executables run under CTest.
 
 ## [0.4.0.10] - 2026-08-18
 
-Speed work (see `_speedup_analysis_plan.md`): profiling-driven, all opt-in
+Speed work: profiling-driven, all opt-in
 or transparently faster, default behavior and numerics unchanged
 (221 tests + 172-check sklearn validation green on two machines).
 
@@ -287,8 +419,7 @@ PyPI (Linux wheels + sdist). No change to default behavior or numerics.
 
 ### Added
 - Redistributable **PyPI packaging**: a `publish` step in the `wheels` workflow
-  (PyPI/TestPyPI via OIDC Trusted Publishing) and hardened `sdist.exclude` so no
-  private `dev/` tooling can enter a source distribution.
+  (PyPI/TestPyPI via OIDC Trusted Publishing) and a hardened `sdist.exclude`.
 - Compile-time `_Static_assert(GP_MAX_DIM <= PICOBO_MAX_DIM)` so the fixed C
   stack buffers can never be under-sized by a future dimension-bound change.
 - Regression tests: `TestBoundaryValidation` (mismatched-length / non-finite
@@ -544,8 +675,6 @@ studies (compare batch strategies per problem/machine/parallelism).
 - **`gp_get_normalization`** (C, → `GP.get_normalization`) and
   `GP.signal_var` — expose the exact input scaling / kernel amplitude so
   Python-side samplers match the C model.
-- `dev/bench_batch_baselines.py`: strategy comparison harness (2-4D synthetic
-  functions, <=200 evals) reporting best-found and suggest/tell overhead.
 - Tests: `tests/test_batch_v2.py` (29 tests — truncate exactness, full-cov
   consistency, LCB/EI optimizer guards, tell_batch equivalence, pending
   rollback, per-strategy batch validity, mini batch-BO vs random search).
@@ -583,9 +712,6 @@ studies (compare batch strategies per problem/machine/parallelism).
   rows ill-conditioned later refits — the "slow tells" issue).
 - **`PathwiseSampler.eval_per_path`**: per-path probe evaluation; the
   refinement loop no longer computes a (q, q) cross matrix for its diagonal.
-- Build/reproducibility documentation in `_dev_readme.md` (CMake stale-cache
-  pitfall after repo moves, buggy system OpenBLAS vs install.sh's pinned
-  BLAS, RNG seeding for reproducible studies).
 
 ### Fixed
 - **Default seeds for stochastic strategies no longer collapse across study
@@ -603,7 +729,7 @@ studies (compare batch strategies per problem/machine/parallelism).
 
 ## [0.4.0.2] - 2026-08-10
 
-Batch-acquisition improvements (Issue02). No change to default `suggest_batch`
+Batch-acquisition improvements. No change to default `suggest_batch`
 output — the new liar defaults to the classic Kriging-Believer mean.
 
 ### Added

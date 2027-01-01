@@ -14,12 +14,13 @@ from .optimizer import Optimizer
 
 
 def minimize(objective, d, budget, bounds=None, seed=42,
-             n_initial=None, kernel="matern32", optimize_noise=True,
-             refit_interval=5, n_restarts=2,
-             n_sobol_candidates=2048, n_local_starts=5, max_lbfgs_iter=20,
+             n_initial=None, kernel=None, optimize_noise=True,
+             refit_interval=None, n_restarts=None,
+             n_sobol_candidates=None, n_local_starts=None,
+             max_lbfgs_iter=None,
              fit_objective="lml", select_by="nlml", warm_restarts=1,
-             theta_prior="none", dsp_sigma=1.0,
-             refit_strategy="periodic", preset=None):
+             theta_prior=None, dsp_sigma=1.0,
+             refit_strategy=None, preset="quality"):
     """Run Bayesian Optimization to minimize an objective function.
 
     Parameters
@@ -62,14 +63,21 @@ def minimize(objective, d, budget, bounds=None, seed=42,
         Restarts for the periodic warm refits (default 1; values > 1 add
         random escape restarts — FAST).
     theta_prior : str
-        'none' (default) or 'dsp': dimension-scaled lengthscale prior —
+        'none' or 'dsp' (quality gear): dimension-scaled lengthscale prior —
         MAP fitting, composes with either objective (FAST).
     dsp_sigma : float
         Prior std (log-space) for theta_prior='dsp' (default 1.0).
     refit_strategy : str
-        'periodic' (default), 'full', 'warm', 'none', or 'adaptive'
+        'amortized' (gears), 'periodic' (preset=None), 'full', 'warm',
+        'none', or 'adaptive'
         (periodic ceiling + early refits on LOO-diagnostic degradation;
         see :class:`Optimizer`).
+    preset : str or None
+        Gear: "quality" (default), "balanced", "fast" (see
+        :data:`picobo.optimizer.GEAR_PRESETS`), or None for the historical
+        base (Matern-3/2, 2 restarts, otherwise the stock Optimizer options).
+        The options above that default to None take the gear's value (or
+        the stock value); values passed explicitly always win.
 
     Returns
     -------
@@ -88,16 +96,21 @@ def minimize(objective, d, budget, bounds=None, seed=42,
         n_initial = max(2 * d, 5)
     n_initial = min(n_initial, budget)
 
-    # v3 Optimizer with the configuration used for all reported benchmarks
-    # (target standardization + power transform + EI/Thompson-sampling
-    # alternation). This is the recommended, measured pipeline.
+    # v3 Optimizer with target standardization + Yeo-Johnson transform; by
+    # default the "quality" gear (the benchmarked configuration). Options
+    # left at None resolve inside Optimizer (explicit > gear > stock).
+    # With preset=None, minimize() keeps its historical base:
+    # Matern-3/2 with 2 restarts on the Optimizer stock configuration.
+    if preset is None:
+        kernel = "matern32" if kernel is None else kernel
+        n_restarts = 2 if n_restarts is None else n_restarts
     surr = Optimizer(
         n_dim=d, kernel=kernel, noise=1e-4,
         refit_strategy=refit_strategy, refit_interval=refit_interval,
         n_restarts=n_restarts, n_sobol_candidates=n_sobol_candidates,
         n_local_starts=n_local_starts, max_local_iters=max_lbfgs_iter,
         optimize_noise=optimize_noise,
-        y_standardize=True, power_transform=True, acq_strategy="ei_ts",
+        y_standardize=True, power_transform=True,
         fit_objective=fit_objective, select_by=select_by,
         warm_restarts=warm_restarts,
         theta_prior=theta_prior, dsp_sigma=dsp_sigma,

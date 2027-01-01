@@ -246,6 +246,7 @@ gp_destroy(gp_model_t* model)
 {
     if (!model) return;
 
+    acq_cache_destroy(model->screen_cache);
     free(model->theta);
     free(model->theta_lower);
     free(model->theta_upper);
@@ -289,18 +290,38 @@ gp_set_normalize(gp_model_t* model, int normalize)
     model->normalize_X = normalize;
 }
 
+/* EXPERIMENTAL: opt-in acquisition screen K*
+ * cache (acq_cache.c). Off by default; disabling drops any held cache.
+ * Cache validity is checked by value on every use, so no other model
+ * mutation needs to know about it. */
+void
+gp_set_screen_cache(gp_model_t* model, int enable)
+{
+    model->screen_cache_enabled = enable ? 1 : 0;
+    if (!enable && model->screen_cache) {
+        acq_cache_destroy(model->screen_cache);
+        model->screen_cache = NULL;
+    }
+}
+
+int
+gp_get_screen_cache(const gp_model_t* model)
+{
+    return model->screen_cache_enabled;
+}
+
 void
 gp_set_noise(gp_model_t* model, double noise_var)
 {
     model->noise_var = noise_var;
 }
 
-void
+int
 gp_set_learn_noise(gp_model_t* model, int flag)
 {
     int want = flag ? 1 : 0;
     if (want == model->learn_noise)
-        return;
+        return GP_STATUS_OK;
 
     int old_nt = model->n_theta;
 
@@ -310,7 +331,10 @@ gp_set_learn_noise(gp_model_t* model, int flag)
         double* nt = (double*)malloc((size_t)new_nt * sizeof(double));
         double* nl = (double*)malloc((size_t)new_nt * sizeof(double));
         double* nu = (double*)malloc((size_t)new_nt * sizeof(double));
-        if (!nt || !nl || !nu) { free(nt); free(nl); free(nu); return; }
+        if (!nt || !nl || !nu) {
+            free(nt); free(nl); free(nu);
+            return GP_STATUS_ENOMEM;
+        }
 
         memcpy(nt, model->theta,       (size_t)old_nt * sizeof(double));
         memcpy(nl, model->theta_lower,  (size_t)old_nt * sizeof(double));
@@ -339,7 +363,10 @@ gp_set_learn_noise(gp_model_t* model, int flag)
         double* nt = (double*)malloc((size_t)new_nt * sizeof(double));
         double* nl = (double*)malloc((size_t)new_nt * sizeof(double));
         double* nu = (double*)malloc((size_t)new_nt * sizeof(double));
-        if (!nt || !nl || !nu) { free(nt); free(nl); free(nu); return; }
+        if (!nt || !nl || !nu) {
+            free(nt); free(nl); free(nu);
+            return GP_STATUS_ENOMEM;
+        }
 
         memcpy(nt, model->theta,       (size_t)new_nt * sizeof(double));
         memcpy(nl, model->theta_lower,  (size_t)new_nt * sizeof(double));
@@ -354,6 +381,7 @@ gp_set_learn_noise(gp_model_t* model, int flag)
         model->n_theta     = new_nt;
         model->learn_noise = 0;
     }
+    return GP_STATUS_OK;
 }
 
 double
@@ -935,6 +963,11 @@ gp_fit(gp_model_t* model,
     if (D != model->D)
         return -1e20;
 
+    /* Every full fit replaces the training data wholesale: bump the
+     * epoch so the screen K* cache (acq_cache.c) can never alias rows
+     * from a previous dataset of coincidentally identical shape. */
+    model->fit_epoch++;
+
     /* Handle edge case: no data */
     if (N <= 0) {
         model->N = 0;
@@ -1047,14 +1080,22 @@ gp_fit(gp_model_t* model,
     return model->lml;
 }
 
-double
-gp_fit_warm_restarts(gp_model_t* model,
-                     const double* X, int N, int D,
-                     const double* y, int n_restarts)
+static double
+gp_fit_warm_restarts_impl(gp_model_t* model,
+                          const double* X, int N, int D,
+                          const double* y, int n_restarts, int max_iter,
+                          double factr, double pgtol)
 {
     /* Validate dimensions */
     if (D != model->D)
         return -1e20;
+
+    /* Like gp_fit: this entry replaces the training data wholesale, so
+     * bump the epoch for the screen K* cache. (The internal refit
+     * policy does NOT come through here — it re-optimizes theta on the
+     * model's own data via hyperopt directly, where the cache's
+     * theta-snapshot comparison is the correct, cheaper check.) */
+    model->fit_epoch++;
 
     /* Handle edge case */
     if (N <= 0) {
@@ -1115,8 +1156,11 @@ gp_fit_warm_restarts(gp_model_t* model,
 
     /* Restart 0 warm-starts from the current theta (theta_init_heuristic
      * is intentionally NOT re-run); restarts 1..n-1 are random escape
-     * hatches within the theta bounds. Max 50 iterations per restart. */
-    hyperopt_multi_restart(model, n_restarts, 50);
+     * hatches within the theta bounds. max_iter caps the L-BFGS-B
+     * iterations per restart (50 for the standard warm refit; a small
+     * value drives the amortized/bounded refit policy). factr/pgtol <= 0
+     * use the standard quality tolerances. */
+    hyperopt_multi_restart_tol(model, n_restarts, max_iter, factr, pgtol);
 
     /* Write back learned noise from theta */
     if (model->learn_noise) {
@@ -1155,6 +1199,34 @@ gp_fit_warm_restarts(gp_model_t* model,
     model->adapt_ref_valid = 0;
 
     return model->lml;
+}
+
+double
+gp_fit_warm_restarts(gp_model_t* model,
+                     const double* X, int N, int D,
+                     const double* y, int n_restarts)
+{
+    return gp_fit_warm_restarts_impl(model, X, N, D, y, n_restarts, 50,
+                                     0.0, 0.0);
+}
+
+/* Bounded warm refit: as gp_fit_warm_restarts, but caps L-BFGS-B at
+ * max_iter iterations per restart and lets the caller loosen the L-BFGS-B
+ * convergence tolerances (factr/pgtol <= 0 keep the standard quality
+ * tolerances 1e4/1e-6). A small max_iter — with loose tolerances,
+ * warm-started from the current theta, which is only one step stale —
+ * drives the amortized refit policy: spreading the hyperparameter refit
+ * across suggests instead of a full multi-iteration refit every
+ * refit_interval tells. max_iter < 1 is clamped to 1. */
+double
+gp_fit_warm_restarts_maxiter(gp_model_t* model,
+                             const double* X, int N, int D,
+                             const double* y, int n_restarts, int max_iter,
+                             double factr, double pgtol)
+{
+    if (max_iter < 1) max_iter = 1;
+    return gp_fit_warm_restarts_impl(model, X, N, D, y, n_restarts, max_iter,
+                                     factr, pgtol);
 }
 
 double
@@ -1350,7 +1422,8 @@ gp_update_noisy(gp_model_t* model, const double* x_new, double y_new,
                               k_cross, k_self) != 0) {
         /* Update failed — fall back to full recomputation */
         model->N = N_new;
-        gp_recompute(model);
+        if (gp_recompute(model) != GP_STATUS_OK)
+            return GP_FIT_FAIL_NUMERIC;
         return model->lml;
     }
 
@@ -1566,6 +1639,12 @@ gp_truncate(gp_model_t* model, int n)
     if (n < 0) n = 0;
     if (n >= model->N) return model->N;   /* nothing to undo */
 
+    /* Screen K* cache: rows >= n become stale the moment a later
+     * gp_update overwrites them, and by then N has grown back so the
+     * cache cannot detect it — invalidate those rows NOW. */
+    if (model->screen_cache)
+        acq_cache_notify_truncate(model->screen_cache, n);
+
     model->N = n;
     if (n == 0) {
         model->fitted = 0;
@@ -1612,16 +1691,16 @@ gp_truncate(gp_model_t* model, int n)
     return model->N;
 }
 
-void
+int
 gp_recompute(gp_model_t* model)
 {
-    if (model->N == 0) return;
+    if (model->N == 0) return GP_STATUS_OK;
 
     picobo_precompute_inv_ls2(model);
 
     if (rebuild_decomposition(model) != 0) {
         model->fitted = 0;
-        return;
+        return GP_STATUS_EFAIL;
     }
 
     /* Recompute LML */
@@ -1642,6 +1721,7 @@ gp_recompute(gp_model_t* model)
 
     model->fitted = 1;
     model->K_inv_valid = 0;
+    return GP_STATUS_OK;
 }
 
 void

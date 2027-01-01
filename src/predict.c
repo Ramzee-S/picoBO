@@ -120,6 +120,79 @@ gp_predict(const gp_model_t* model,
     free(X_test_norm);
 }
 
+/* ── gp_predict_prebuilt ─────────────────────────────────────────────
+ * EXPERIMENTAL (screen K* cache, acq_cache.c): gp_predict from a
+ * prebuilt cross-kernel K(X_train, X_test) — rows [0, N) of a buffer
+ * with leading dimension ldk >= N, M columns — skipping the O(N·M·D)
+ * kernel build. Bit-identity contract with gp_predict:
+ *   - mean: same dgemv on the same values (lda only changes addressing,
+ *     not per-column summation order);
+ *   - std: rows are packed into an lda-N scratch first, so the dtrsm
+ *     and column norms run argument-identical to the uncached call.
+ * Returns 0, or -1 on scratch allocation failure (outputs untouched —
+ * the caller must fall back to gp_predict). */
+int
+gp_predict_prebuilt(const gp_model_t* model, int M,
+                    const double* kstar, int ldk,
+                    double* mean_out, double* std_out)
+{
+    const int N = model->N;
+    const int N_alloc = model->N_alloc;
+
+    if (!model->fitted || N == 0 || M == 0) {
+        for (int m = 0; m < M; m++)
+            mean_out[m] = 0.0;
+        if (std_out)
+            for (int m = 0; m < M; m++)
+                std_out[m] = 0.0;
+        return 0;
+    }
+    if (ldk < N)
+        return -1;
+
+    /* ── Posterior mean: mean = k_star' @ alpha + y_mean ─────────── */
+    {
+        const char trans = 'T';
+        const double one = 1.0, zero = 0.0;
+        const int inc1 = 1;
+        int n_rows = N, n_cols = M;
+        int lda = ldk;
+        dgemv_(&trans, &n_rows, &n_cols, &one, kstar, &lda,
+               model->alpha, &inc1, &zero, mean_out, &inc1);
+    }
+    for (int m = 0; m < M; m++)
+        mean_out[m] += model->y_mean;
+
+    /* ── Posterior variance via batch triangular solve ─────────── */
+    if (std_out) {
+        const double k_self_val = kernel_self(model);
+
+        double* V = (double*)malloc((size_t)N * (size_t)M * sizeof(double));
+        if (!V)
+            return -1;
+        for (int m = 0; m < M; m++)
+            memcpy(V + (size_t)m * N, kstar + (size_t)m * ldk,
+                   (size_t)N * sizeof(double));
+
+        {
+            const double one = 1.0;
+            int n = N, m = M;
+            int lda = N_alloc;
+            int ldb = N;
+            dtrsm_("L", "L", "N", "N", &n, &m, &one,
+                   model->L, &lda, V, &ldb);
+        }
+        for (int m = 0; m < M; m++) {
+            const double* col = V + (size_t)m * N;
+            double v_sq = simd_dot(col, col, N);
+            double var = k_self_val - v_sq;
+            std_out[m] = (var > 0.0) ? sqrt(var) : 0.0;
+        }
+        free(V);
+    }
+    return 0;
+}
+
 /* ── gp_predict_full_cov ─────────────────────────────────────────────
  * Joint posterior over M test points:
  *   mean = K_*' alpha + y_mean                       (length M)

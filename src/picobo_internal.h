@@ -13,7 +13,7 @@
 #define PICOBO_MAX_GROUPS   64
 /* Keep in sync with python/picobo/__init__.py (checked by tests/test_build.py
  * via gp_version()). */
-#define PICOBO_VERSION     "0.4.0.13"
+#define PICOBO_VERSION     "0.4.1.1"
 
 /* Fixed-size stack buffers throughout the C core are sized by PICOBO_MAX_DIM,
  * while gp_create() only admits n_dim <= GP_MAX_DIM. If a future edit raised
@@ -171,6 +171,17 @@ struct gp_model {
      * criterion (gp_restart_select_t) */
     int fit_objective;
     int restart_selection;
+
+    /* EXPERIMENTAL: opt-in acquisition screen
+     * K* cache (acq_cache.c). The screen's candidate set is static
+     * within a run and X_train grows by one row per update, so the
+     * O(N·M·D) cross-kernel K(X_train, X_cand) can be cached and grown
+     * one row per tell instead of rebuilt every suggest. fit_epoch is
+     * bumped by every gp_fit so a full data replacement can never alias
+     * a stale cache (theta / normalization snapshots catch refits). */
+    int screen_cache_enabled;
+    struct acq_screen_cache* screen_cache;
+    unsigned long long fit_epoch;
 };
 
 /* ── Signal variance index helper ─────────────────────────────── */
@@ -257,12 +268,56 @@ double hyperopt_lbfgsb(gp_model_t* model, double* theta,
                        int max_iter, double factr, double pgtol);
 double hyperopt_multi_restart(gp_model_t* model, int n_restarts,
                               int max_iter);
+double hyperopt_multi_restart_tol(gp_model_t* model, int n_restarts,
+                                  int max_iter, double factr, double pgtol);
 
 /* predict.c — uses public API */
+/* Predict from a prebuilt cross-kernel K(X_train, X_cand) (N rows used,
+ * leading dimension ldk >= N, M columns) instead of building it. Mirrors
+ * gp_predict bit-for-bit: the mean gemv runs on kstar directly; the std
+ * path packs rows [0,N) into an lda-N scratch so the dtrsm call matches
+ * the uncached one argument-for-argument. Returns 0, or -1 on scratch
+ * allocation failure with outputs untouched (caller must fall back). */
+int gp_predict_prebuilt(const gp_model_t* model, int M,
+                        const double* kstar, int ldk,
+                        double* mean_out, double* std_out);
 
 /* acquisition.c */
 double normal_cdf(double x);
 double normal_pdf(double x);
+/* EI / LCB over a prebuilt K* (same contract as gp_predict_prebuilt).
+ * Identical transforms to gp_acquisition_ei / gp_acquisition_lcb.
+ * Return 0, or -1 on allocation failure with outputs untouched. */
+int gp_acquisition_ei_prebuilt(const gp_model_t* model, int M,
+                               const double* kstar, int ldk,
+                               double f_best, double* ei_out);
+int gp_acquisition_lcb_prebuilt(const gp_model_t* model, int M,
+                                const double* kstar, int ldk,
+                                double kappa, double* lcb_out);
+
+/* acq_opt.c */
+/* Fill X_out (M x D col-major, lda M) with the sampler's candidate set
+ * in [0,1]^D — the exact generation optimize_acq uses (sobol offset 1,
+ * halton offset 0; uniform/lhs consume the library-global RNG). */
+void acq_generate_candidates(double* X_out, int M, int D, int sampler);
+
+/* acq_cache.c — EXPERIMENTAL opt-in screen K* cache */
+/* Ensure the model's screen cache covers (lb, ub, M, sampler) and rows
+ * [0, model->N). Rebuilds on any mismatch (theta / normalization /
+ * fit_epoch / bounds / size / sampler / capacity), appends rows for new
+ * training points otherwise. On success returns 0 and sets *X_cand_out
+ * (M x D col-major, lda M, scaled to [lb, ub]), *kstar_out and *ldk_out.
+ * Returns -1 (allocation failure or unfit model) — caller must fall back
+ * to the uncached path. */
+int acq_cache_acquire(gp_model_t* model, const double* lb, const double* ub,
+                      int M, int sampler,
+                      const double** X_cand_out, const double** kstar_out,
+                      int* ldk_out);
+void acq_cache_destroy(struct acq_screen_cache* cache);
+/* Called by gp_truncate BEFORE it shrinks model->N: marks cached rows
+ * >= n as invalid (a later gp_update may overwrite those X rows while
+ * growing N back, which the acquire-time check cannot see). */
+void acq_cache_notify_truncate(struct acq_screen_cache* cache, int n);
 
 /* loo.c */
 void compute_K_inv(gp_model_t* model);
